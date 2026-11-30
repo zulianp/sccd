@@ -26,7 +26,9 @@
 #error "SCCD_HIP_WAVEFRONT_SIZE must be set for a HIP build (CMake sets it from SCCD_HIP_WAVEFRONT_SIZE)"
 #endif
 #define SCCD_WARP_SIZE SCCD_HIP_WAVEFRONT_SIZE
-#if defined(__HIP_DEVICE_COMPILE__)
+// ROCm 7's clang no longer predefines __AMDGCN_WAVEFRONT_SIZE, so the check
+// runs where the compiler still states the width and is skipped where it does not.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-pragma"
 static_assert(__AMDGCN_WAVEFRONT_SIZE == SCCD_WARP_SIZE,
@@ -226,6 +228,56 @@ namespace sccd {
                 old = atomicCAS(a, assumed, __double_as_longlong(val));
             } while (assumed != old);
             return __longlong_as_double(old);
+        }
+
+        // HIP's hardware double min, unsafeAtomicMin (ROCm 5.3 and later). HIP
+        // compiles it to one instruction (flat_atomic_fmin_f64) on gfx90a and
+        // gfx94x, and from ROCm 7 on gfx950, and to a compare-and-swap loop on
+        // every other AMD target, so it is a correct minimum wherever it builds.
+        // "Unsafe" refers to fine-grained memory, where the instruction is not
+        // guaranteed to act: callers pass only shared memory or coarse-grained
+        // device memory (see narrow_phase_generic). CUDA, HIP on NVIDIA, and
+        // older ROCm use the loop above instead.
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__) && defined(HIP_VERSION) && \
+    HIP_VERSION >= 50300000
+#define SCCD_HIP_HAS_UNSAFE_ATOMIC_MIN 1
+#else
+#define SCCD_HIP_HAS_UNSAFE_ATOMIC_MIN 0
+#endif
+
+        // The hardware min with the loop's early exit kept: most calls carry a
+        // value that does not lower the bound, and those read it and return
+        // without an atomic, as the loop does. Only a lower value pays for one.
+        // Without the read, every call was an atomic, and on puffer-ball the
+        // narrow phase's many blocks queued at the point of coherence: 0.50x
+        // the loop's speed on an MI300A, against 1.01x with it.
+        static inline __device__ double atomic_min_test_first(double* address, double val) {
+#if SCCD_HIP_HAS_UNSAFE_ATOMIC_MIN
+            const double cur = __hip_atomic_load(address, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (cur <= val) return cur;
+            return unsafeAtomicMin(address, val);
+#else
+            return atomic_min(address, val);
+#endif
+        }
+
+        // The narrow phase's bound in shared memory: every thread of a block
+        // lowers it, every search iteration. A __shared__ variable is never
+        // fine-grained, so the hardware min is safe here. Off by default: on an
+        // MI300A (ROCm 6.4.1, two repeats), on top of the global bound's hardware
+        // min, it moved the earliest-impact narrow phase from 1.97x / 1.29x /
+        // 1.01x to 2.03x / 1.38x / 0.90x on armadillo-rollers / cloth-funnel /
+        // puffer-ball, against the loop.
+#ifndef SCCD_HIP_HW_ATOMIC_MIN_SHARED
+#define SCCD_HIP_HW_ATOMIC_MIN_SHARED 0
+#endif
+
+        static inline __device__ double atomic_min_shared(double* address, double val) {
+#if SCCD_HIP_HW_ATOMIC_MIN_SHARED
+            return atomic_min_test_first(address, val);
+#else
+            return atomic_min(address, val);
+#endif
         }
 
     }  // namespace device
