@@ -78,6 +78,7 @@
 // trying to construct the case.
 
 #include "sccd_narrowphase.cuh"
+#include "sccd_broadphase.cuh"
 #include "sccd_narrowphase_vq.cuh"
 
 #include "sccd_narrowphase.hpp"
@@ -105,6 +106,7 @@ namespace {
         if (err_ != cudaSuccess) {                                                                   \
             std::fprintf(                                                                            \
                 stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(err_), __FILE__, __LINE__);         \
+            sccd::device::release_cached_memory();                                                   \
             std::exit(2);                                                                            \
         }                                                                                            \
     } while (0)
@@ -512,7 +514,7 @@ namespace {
             toi_mem = mem;
             const size_t toi_bytes = sizeof(scalar_t) * s.nq();
             switch (mem) {
-#if defined(SCCD_ENABLE_HIP)
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
                 case ToiMem::FineGrained:
                     SCCD_CUDA_CHECK(hipExtMallocWithFlags((void**)&d_toi, toi_bytes, hipDeviceMallocFinegrained));
                     break;
@@ -555,7 +557,7 @@ namespace {
             cudaFree(d_elem);
             cudaFree(d_q0);
             cudaFree(d_q1);
-#if defined(SCCD_ENABLE_HIP)
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
             if (toi_mem == ToiMem::PinnedHost) {
                 (void)hipHostFree(d_toi);
                 return;
@@ -714,6 +716,11 @@ namespace {
 }  // namespace
 
 int main() {
+    // The pipeline's cached device memory is freed before main returns, as chipStar needs
+    // (sccd_broadphase.cuh); the failure paths release it before std::exit.
+    struct ReleaseCachedMemory {
+        ~ReleaseCachedMemory() { sccd::device::release_cached_memory(); }
+    } release_cached_memory_at_return;
     // Unbuffered: this runs under ctest with stdout redirected, and a crash with
     // a full buffer loses exactly the line that says where it happened.
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -792,7 +799,7 @@ int main() {
             bad += report(tlabel, touch, failing_runs ? worst : last);
         }
 
-#if defined(SCCD_ENABLE_HIP)
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
         // The output in memory the hardware min is not guaranteed on; see ToiMem.
         set_mode(2);
         for (const ToiMem mem : {ToiMem::FineGrained, ToiMem::PinnedHost, ToiMem::Managed}) {
