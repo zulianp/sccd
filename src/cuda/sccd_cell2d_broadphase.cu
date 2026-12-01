@@ -16,6 +16,19 @@
 
 #define SCCD_C2D_N_WARPS_PER_BLOCK 8
 
+// The lanes the four box-per-group launches give each box: the group tests
+// that many cells of a row, and that many entries of a cell, per step. The
+// default is the whole warp, which is the code as it was; a smaller power of
+// two splits a warp between SCCD_WARP_SIZE / SCCD_C2D_LANE_GROUP boxes, each
+// with its own ballots over its own slice of the lane mask. Meant for HIP,
+// whose 64-wide wavefront gives a box twice the lanes a CUDA warp does.
+#ifndef SCCD_C2D_LANE_GROUP
+#define SCCD_C2D_LANE_GROUP SCCD_WARP_SIZE
+#endif
+static_assert(SCCD_C2D_LANE_GROUP >= 1 && SCCD_C2D_LANE_GROUP <= SCCD_WARP_SIZE &&
+                  (SCCD_C2D_LANE_GROUP & (SCCD_C2D_LANE_GROUP - 1)) == 0,
+              "SCCD_C2D_LANE_GROUP must be a power of two no larger than the warp");
+
 // The four warp-per-box launches (self count and collect, vertex-face count and
 // collect) give every box a whole warp, so their grid holds 32 or 64 times as
 // many threads as there are boxes. HIP bounds a grid dimension by its
@@ -46,7 +59,7 @@
 // else as many rows of the widest x as it takes. The kernels return for a warp
 // past n, so the last row's surplus does nothing.
 static inline dim3 sccd_c2d_warp_grid(const ptrdiff_t n, const unsigned block) {
-    const ptrdiff_t blocks = (n * SCCD_WARP_SIZE + block - 1) / block;
+    const ptrdiff_t blocks = (n * SCCD_C2D_LANE_GROUP + block - 1) / block;
     const ptrdiff_t max_x = SCCD_C2D_WARP_GRID_MAX_ITEMS / block;
     if (blocks <= max_x) return dim3((unsigned)blocks);
     return dim3((unsigned)max_x, (unsigned)((blocks + max_x - 1) / max_x));
@@ -74,6 +87,25 @@ static inline dim3 sccd_c2d_warp_grid(const ptrdiff_t n, const unsigned block) {
 #if SCCD_DEVICE_SOA_ROWS_ONCE
 #include <cstring>
 #include <mutex>
+#endif
+
+// The forward walks test SCCD_C2D_LANE_GROUP cells of a row at once (by default a warp's width), one
+// per lane, and then scan the survivors in ascending order -- the order the serial test visits them
+// in, so the pairs and their order are unchanged. Tested one at a time, a box spanning many cells kept
+// its warp running long after the rest of the launch had finished: Nsight Compute had cloth-funnel's
+// edge-edge kernels active on 16-18% of the elapsed SM cycles. On a GH200 the broad-phase queries
+// fall 26% on cloth-funnel, 12% on armadillo-rollers, 14% on n-body, 13% on puffer-ball and 7% on
+// rod-twist, with the same candidate pairs on every case.
+#ifndef SCCD_C2D_WARP_CELL_BALLOT
+#define SCCD_C2D_WARP_CELL_BALLOT 1
+#endif
+
+// Grid sizing reduces all three axes in two launches instead of six; each block does the same
+// arithmetic in the same order, so the grid it chooses is bit-identical. Four fewer launches per
+// binning take 8% off the device prep on cloth-funnel and 12% on armadillo-rollers, the scenes made
+// of many small steps (GH200), and nothing measurable on the large ones.
+#ifndef SCCD_DEVICE_FUSED_GRID_STATS
+#define SCCD_DEVICE_FUSED_GRID_STATS 1
 #endif
 
 namespace sccd {
@@ -271,12 +303,12 @@ namespace sccd {
              * this kernel charges by length.
              */
             template <typename T>
-            __global__ void grid_stats_partial_kernel(const ptrdiff_t n,
-                                                      const T* const SCCD_RESTRICT lo,
-                                                      const T* const SCCD_RESTRICT hi,
-                                                      T* const SCCD_RESTRICT part_min,
-                                                      T* const SCCD_RESTRICT part_max,
-                                                      T* const SCCD_RESTRICT part_sum) {
+            static __device__ __forceinline__ void grid_stats_partial_block(const ptrdiff_t n,
+                                                                            const T* const SCCD_RESTRICT lo,
+                                                                            const T* const SCCD_RESTRICT hi,
+                                                                            T* const SCCD_RESTRICT part_min,
+                                                                            T* const SCCD_RESTRICT part_max,
+                                                                            T* const SCCD_RESTRICT part_sum) {
                 extern __shared__ char s_raw[];
                 T* const s_min = (T*)s_raw;
                 T* const s_max = s_min + blockDim.x;
@@ -314,6 +346,35 @@ namespace sccd {
                 }
             }
 
+            template <typename T>
+            __global__ void grid_stats_partial_kernel(const ptrdiff_t n,
+                                                      const T* const SCCD_RESTRICT lo,
+                                                      const T* const SCCD_RESTRICT hi,
+                                                      T* const SCCD_RESTRICT part_min,
+                                                      T* const SCCD_RESTRICT part_max,
+                                                      T* const SCCD_RESTRICT part_sum) {
+                grid_stats_partial_block<T>(n, lo, hi, part_min, part_max, part_sum);
+            }
+
+            /** \brief The three axes' rows and partial arrays, for the fused launches. */
+            template <typename T>
+            struct GridStatsAxes {
+                const T* lo[3];
+                const T* hi[3];
+                T* parts;  // 9 arrays of nslots: (min, max, sum) per axis
+                T* out;    // 9 values: (min, max, sum) per axis
+                int nslots;
+            };
+
+            /** \brief All three axes' partial reductions in one launch, one axis per
+             *         grid row (blockIdx.y); each block does what the per-axis kernel does. */
+            template <typename T>
+            __global__ void grid_stats_partial3_kernel(const ptrdiff_t n, const GridStatsAxes<T> ax) {
+                const int d = blockIdx.y;
+                T* const p = ax.parts + (ptrdiff_t)(3 * d) * ax.nslots;
+                grid_stats_partial_block<T>(n, ax.lo[d], ax.hi[d], p, p + ax.nslots, p + 2 * (ptrdiff_t)ax.nslots);
+            }
+
             /**
              * \brief Combine the per-block partials into the axis's three values.
              *
@@ -326,13 +387,13 @@ namespace sccd {
              * cannot share a kernel.
              */
             template <typename T>
-            __global__ void grid_stats_final_kernel(const int nparts,
-                                                    const T* const SCCD_RESTRICT part_min,
-                                                    const T* const SCCD_RESTRICT part_max,
-                                                    const T* const SCCD_RESTRICT part_sum,
-                                                    T* const SCCD_RESTRICT out_min,
-                                                    T* const SCCD_RESTRICT out_max,
-                                                    T* const SCCD_RESTRICT out_sum) {
+            static __device__ __forceinline__ void grid_stats_final_block(const int nparts,
+                                                                          const T* const SCCD_RESTRICT part_min,
+                                                                          const T* const SCCD_RESTRICT part_max,
+                                                                          const T* const SCCD_RESTRICT part_sum,
+                                                                          T* const SCCD_RESTRICT out_min,
+                                                                          T* const SCCD_RESTRICT out_max,
+                                                                          T* const SCCD_RESTRICT out_sum) {
                 extern __shared__ char s_raw[];
                 T* const s_min = (T*)s_raw;
                 T* const s_max = s_min + blockDim.x;
@@ -364,6 +425,26 @@ namespace sccd {
                     *out_max = s_max[0];
                     *out_sum = s_sum[0];
                 }
+            }
+
+            template <typename T>
+            __global__ void grid_stats_final_kernel(const int nparts,
+                                                    const T* const SCCD_RESTRICT part_min,
+                                                    const T* const SCCD_RESTRICT part_max,
+                                                    const T* const SCCD_RESTRICT part_sum,
+                                                    T* const SCCD_RESTRICT out_min,
+                                                    T* const SCCD_RESTRICT out_max,
+                                                    T* const SCCD_RESTRICT out_sum) {
+                grid_stats_final_block<T>(nparts, part_min, part_max, part_sum, out_min, out_max, out_sum);
+            }
+
+            /** \brief All three axes' final combines in one launch, one block per axis. */
+            template <typename T>
+            __global__ void grid_stats_final3_kernel(const int nparts, const GridStatsAxes<T> ax) {
+                const int d = blockIdx.y;
+                const T* const p = ax.parts + (ptrdiff_t)(3 * d) * ax.nslots;
+                grid_stats_final_block<T>(nparts, p, p + ax.nslots, p + 2 * (ptrdiff_t)ax.nslots,
+                                          ax.out + 3 * d, ax.out + 3 * d + 1, ax.out + 3 * d + 2);
             }
 
             template <typename T>
@@ -796,6 +877,67 @@ namespace sccd {
                 }
             }
 
+            /** \brief Index of the lowest set lane of \p m (which must be non-zero). */
+            static __device__ __forceinline__ int lowest_lane(const device::lane_mask_t m) {
+                if constexpr (sizeof(device::lane_mask_t) == 8) {
+                    return __ffsll((long long)m) - 1;
+                } else {
+                    return __ffs((int)m) - 1;
+                }
+            }
+
+            // A box's lanes: SCCD_C2D_LANE_GROUP consecutive lanes of a warp.
+            // At the default, the whole warp, these are the warp's lane and
+            // ballot. Smaller, a group's ballot is its slice of the warp's,
+            // shifted to bit 0, so lanes_below, popc and lowest_lane read it as
+            // they read a warp's. Every lane of a group runs the same trip
+            // counts, so a group is converged at its ballots even when the
+            // groups of one warp are not; CUDA's ballot names the group's lanes
+            // for that reason.
+            static __device__ __forceinline__ unsigned group_lane() {
+                return threadIdx.x & (SCCD_C2D_LANE_GROUP - 1);
+            }
+
+            static __device__ __forceinline__ device::lane_mask_t group_ballot(const bool p) {
+                if constexpr (SCCD_C2D_LANE_GROUP == SCCD_WARP_SIZE) {
+                    return device::warp_ballot(p);
+                } else {
+                    const unsigned first =
+                        (threadIdx.x & (SCCD_WARP_SIZE - 1)) & ~(unsigned)(SCCD_C2D_LANE_GROUP - 1);
+                    const device::lane_mask_t bits =
+                        (device::lane_mask_t(1) << SCCD_C2D_LANE_GROUP) - device::lane_mask_t(1);
+#if defined(SCCD_ENABLE_HIP)
+                    return (__ballot(p) >> first) & bits;
+#else
+                    return (__ballot_sync((unsigned)(bits << first), p) >> first) & bits;
+#endif
+                }
+            }
+
+            /**
+             * \brief Visit the cells \p c0 .. \p c0e of row \p row whose bound reaches
+             *        \p amin1, in ascending order, testing a warp's width of them at once.
+             */
+            template <typename T, typename Visit>
+            static __device__ __forceinline__ void warp_row_cells(const ptrdiff_t row,
+                                                                  int c0,
+                                                                  const int c0e,
+                                                                  const T amin1,
+                                                                  const T* const SCCD_RESTRICT cell_hi1,
+                                                                  Visit&& visit) {
+                const int lane = (int)group_lane();
+                for (; c0 <= c0e; c0 += SCCD_C2D_LANE_GROUP) {
+                    const int mine = c0 + lane;
+                    const bool ok = mine <= c0e && !(cell_hi1[row + mine] < amin1);
+                    device::lane_mask_t m = group_ballot(ok);
+                    while (m) {
+                        const int b = lowest_lane(m);
+                        m &= m - 1;
+                        visit(row + c0 + b);
+                    }
+                }
+            }
+
             /** \brief First column of a row whose running maximum reaches \p v. */
             template <typename T>
             static __device__ __forceinline__ int lower_bound_row(const T* const SCCD_RESTRICT p,
@@ -847,7 +989,7 @@ namespace sccd {
                 const T* const SCCD_RESTRICT row_prefix,
                 const T* const SCCD_RESTRICT cell_hi1,
                 Combine&& combine) {
-                const unsigned lane = threadIdx.x & (SCCD_WARP_SIZE - 1);
+                const unsigned lane = group_lane();
 
                 const T aminx = aabbs[0][fi], aminy = aabbs[1][fi], aminz = aabbs[2][fi];
                 const T amaxx = aabbs[3][fi], amaxy = aabbs[4][fi], amaxz = aabbs[5][fi];
@@ -866,7 +1008,7 @@ namespace sccd {
                     const ptrdiff_t end = cellptr[cell + 1];
                     // Every lane runs the same trip count, so the warp is
                     // converged where combine takes its ballot.
-                    for (ptrdiff_t base = begin; base < end; base += SCCD_WARP_SIZE) {
+                    for (ptrdiff_t base = begin; base < end; base += SCCD_C2D_LANE_GROUP) {
                         const ptrdiff_t k = base + (ptrdiff_t)lane;
                         bool keep = false;
                         ptrdiff_t j = 0;
@@ -900,11 +1042,16 @@ namespace sccd {
                     } else {
                         c0 = lower_bound_row<T>(row_prefix + row, c0e + 1, amin0);
                     }
+#if SCCD_C2D_WARP_CELL_BALLOT
+                    warp_row_cells<T>(row, c0, c0e, amin1, cell_hi1,
+                                      [&](const ptrdiff_t cell) { scan(cell, false); });
+#else
                     for (; c0 <= c0e; ++c0) {
                         const ptrdiff_t cell = row + c0;
                         if (cell_hi1[cell] < amin1) continue;
                         scan(cell, false);
                     }
+#endif
                 }
             }
 
@@ -921,10 +1068,10 @@ namespace sccd {
                                                   const T* const SCCD_RESTRICT cell_hi1,
                                                   ptrdiff_t* const SCCD_RESTRICT ccdptr) {
                 const ptrdiff_t tid = SCCD_C2D_WARP_TID();
-                const ptrdiff_t fi = tid / SCCD_WARP_SIZE;
+                const ptrdiff_t fi = tid / SCCD_C2D_LANE_GROUP;
                 if (tid == 0) ccdptr[0] = 0;
-                // Uniform over the warp, so the whole warp leaves together and
-                // the ballots below are taken converged.
+                // Uniform over the group, so the whole group leaves together and
+                // its ballots below are taken converged.
                 if (fi >= element_count) return;
 
                 I ev[nxe];
@@ -934,10 +1081,10 @@ namespace sccd {
                 warp_forward_self_partner<nxe, T, I>(
                     aabbs, fi, idx, elements, element_stride, ev, grid, cellptr, cellidx,
                     row_prefix, cell_hi1, [&](const bool keep, const I) {
-                        count += device::warp_popc(device::warp_ballot(keep));
+                        count += device::warp_popc(group_ballot(keep));
                     });
                 // Every lane accumulated the same total, so one writes it.
-                if ((threadIdx.x & (SCCD_WARP_SIZE - 1)) == 0) ccdptr[fi + 1] = count;
+                if (group_lane() == 0) ccdptr[fi + 1] = count;
             }
 
             template <int nxe, typename T, typename I>
@@ -955,10 +1102,10 @@ namespace sccd {
                                                     I* const SCCD_RESTRICT first_out,
                                                     I* const SCCD_RESTRICT second_out) {
                 const ptrdiff_t tid = SCCD_C2D_WARP_TID();
-                const ptrdiff_t fi = tid / SCCD_WARP_SIZE;
+                const ptrdiff_t fi = tid / SCCD_C2D_LANE_GROUP;
                 if (fi >= element_count) return;
 
-                const unsigned lane = threadIdx.x & (SCCD_WARP_SIZE - 1);
+                const unsigned lane = group_lane();
                 const device::lane_mask_t below = device::lanes_below(lane);
 
                 const I idxi = idx[fi];
@@ -971,7 +1118,7 @@ namespace sccd {
                 warp_forward_self_partner<nxe, T, I>(
                     aabbs, fi, idx, elements, element_stride, ev, grid, cellptr, cellidx,
                     row_prefix, cell_hi1, [&](const bool keep, const I jidx) {
-                        const device::lane_mask_t mask = device::warp_ballot(keep);
+                        const device::lane_mask_t mask = group_ballot(keep);
                         if (keep) {
                             const ptrdiff_t w = at + (ptrdiff_t)device::warp_popc(mask & below);
                             first_out[w] = idxi < jidx ? idxi : jidx;
@@ -1046,7 +1193,7 @@ namespace sccd {
                 const T* const SCCD_RESTRICT cell_hi1,
                 const int* const SCCD_RESTRICT krow,
                 Combine&& combine) {
-                const unsigned lane = threadIdx.x & (SCCD_WARP_SIZE - 1);
+                const unsigned lane = group_lane();
 
                 const T aminx = first_aabbs[0][fi];
                 const T aminy = first_aabbs[1][fi];
@@ -1073,15 +1220,12 @@ namespace sccd {
                     const ptrdiff_t row = (ptrdiff_t)c1 * grid.n0;
                     int c0 = lower_bound_row<T>(row_prefix + row, c0e + 1, amin0);
 
-                    for (; c0 <= c0e; ++c0) {
-                        const ptrdiff_t cell = row + c0;
-                        if (cell_hi1[cell] < amin1) continue;
-
+                    const auto scan = [&](const ptrdiff_t cell) {
                         const ptrdiff_t begin = cellptr[cell];
                         const ptrdiff_t end = cellptr[cell + 1];
                         // Every lane runs the same trip count, so the warp is
                         // converged where combine takes its ballot.
-                        for (ptrdiff_t base = begin; base < end; base += SCCD_WARP_SIZE) {
+                        for (ptrdiff_t base = begin; base < end; base += SCCD_C2D_LANE_GROUP) {
                             const ptrdiff_t k = base + (ptrdiff_t)lane;
                             bool keep = false;
                             I jidx = 0;
@@ -1107,7 +1251,16 @@ namespace sccd {
                             }
                             combine(keep, jidx);
                         }
+                    };
+#if SCCD_C2D_WARP_CELL_BALLOT
+                    warp_row_cells<T>(row, c0, c0e, amin1, cell_hi1, scan);
+#else
+                    for (; c0 <= c0e; ++c0) {
+                        const ptrdiff_t cell = row + c0;
+                        if (cell_hi1[cell] < amin1) continue;
+                        scan(cell);
                     }
+#endif
                 }
             }
 
@@ -1127,10 +1280,10 @@ namespace sccd {
                                                 const int* const SCCD_RESTRICT krow,
                                                 ptrdiff_t* const SCCD_RESTRICT ccdptr) {
                 const ptrdiff_t tid = SCCD_C2D_WARP_TID();
-                const ptrdiff_t vi = tid / SCCD_WARP_SIZE;
+                const ptrdiff_t vi = tid / SCCD_C2D_LANE_GROUP;
                 if (tid == 0) ccdptr[0] = 0;
-                // Uniform over the warp, so the whole warp leaves together and
-                // the ballots below are taken converged.
+                // Uniform over the group, so the whole group leaves together and
+                // its ballots below are taken converged.
                 if (vi >= vertex_count) return;
 
                 ptrdiff_t count = 0;
@@ -1138,10 +1291,10 @@ namespace sccd {
                     vaabbs, vi, vertex_idx[vi], faabbs, face_idx, face_elements,
                     face_element_stride, grid, cellptr, cellidx, row_prefix, cell_hi1, krow,
                     [&](const bool keep, const I) {
-                        count += device::warp_popc(device::warp_ballot(keep));
+                        count += device::warp_popc(group_ballot(keep));
                     });
                 // Every lane accumulated the same total, so one writes it.
-                if ((threadIdx.x & (SCCD_WARP_SIZE - 1)) == 0) ccdptr[vi + 1] = count;
+                if (group_lane() == 0) ccdptr[vi + 1] = count;
             }
 
             template <int S, typename T, typename I>
@@ -1162,10 +1315,10 @@ namespace sccd {
                                                   I* const SCCD_RESTRICT face_out,
                                                   I* const SCCD_RESTRICT vertex_out) {
                 const ptrdiff_t tid = SCCD_C2D_WARP_TID();
-                const ptrdiff_t vi = tid / SCCD_WARP_SIZE;
+                const ptrdiff_t vi = tid / SCCD_C2D_LANE_GROUP;
                 if (vi >= vertex_count) return;
 
-                const unsigned lane = threadIdx.x & (SCCD_WARP_SIZE - 1);
+                const unsigned lane = group_lane();
                 const device::lane_mask_t below = device::lanes_below(lane);
 
                 const I vidx = vertex_idx[vi];
@@ -1177,7 +1330,7 @@ namespace sccd {
                     vaabbs, vi, vidx, faabbs, face_idx, face_elements, face_element_stride,
                     grid, cellptr, cellidx, row_prefix, cell_hi1, krow,
                     [&](const bool keep, const I jidx) {
-                        const device::lane_mask_t mask = device::warp_ballot(keep);
+                        const device::lane_mask_t mask = group_ballot(keep);
                         if (keep) {
                             const ptrdiff_t w = at + (ptrdiff_t)device::warp_popc(mask & below);
                             face_out[w] = jidx;
@@ -1248,6 +1401,20 @@ namespace sccd {
             T* const parts = stats + 9;
             T h_min[3], h_max[3], h_sum[3];
             const size_t shmem = 3 * kB * sizeof(T);
+#if SCCD_DEVICE_FUSED_GRID_STATS
+            {
+                detail::GridStatsAxes<T> ax;
+                for (int d = 0; d < 3; ++d) {
+                    ax.lo[d] = rows[d];
+                    ax.hi[d] = rows[SCCD_DIM + d];
+                }
+                ax.parts = parts;
+                ax.out = stats;
+                ax.nslots = kG;
+                detail::grid_stats_partial3_kernel<T><<<dim3(nparts, 3), kB, shmem>>>(n, ax);
+                detail::grid_stats_final3_kernel<T><<<dim3(1, 3), kB, shmem>>>(nparts, ax);
+            }
+#else
             for (int d = 0; d < 3; ++d) {
                 // Each axis gets its own third of the partial space, so the
                 // three reductions stay independent.
@@ -1262,6 +1429,7 @@ namespace sccd {
                 detail::grid_stats_final_kernel<T><<<1, kB, shmem>>>(
                     nparts, pmin, pmax, psum, stats + 3 * d, stats + 3 * d + 1, stats + 3 * d + 2);
             }
+#endif
             SCCD_CUDA_LAST_ERROR();
             T host_stats[9];
             SCCD_CHECK_CUDA(cudaMemcpy(host_stats, stats, sizeof(T) * 9, cudaMemcpyDeviceToHost));
@@ -1615,7 +1783,7 @@ namespace sccd {
 #if SCCD_C2D_WARP_GRID_2D
             const dim3 gridsz = sccd_c2d_warp_grid(element_count, block.x);
 #else
-            dim3 gridsz((element_count * SCCD_WARP_SIZE + block.x - 1) / block.x);
+            dim3 gridsz((element_count * SCCD_C2D_LANE_GROUP + block.x - 1) / block.x);
 #endif
             detail::min_count_self_kernel<nxe, T, I><<<gridsz, block>>>(
                 element_count, aabbs, idx, element_stride, elements, grid, cellptr, cellidx,
@@ -1643,7 +1811,7 @@ namespace sccd {
 #if SCCD_C2D_WARP_GRID_2D
             const dim3 gridsz = sccd_c2d_warp_grid(element_count, block.x);
 #else
-            dim3 gridsz((element_count * SCCD_WARP_SIZE + block.x - 1) / block.x);
+            dim3 gridsz((element_count * SCCD_C2D_LANE_GROUP + block.x - 1) / block.x);
 #endif
             detail::min_collect_self_kernel<nxe, T, I><<<gridsz, block>>>(
                 element_count, aabbs, idx, element_stride, elements, grid, cellptr, cellidx,
@@ -1695,7 +1863,7 @@ namespace sccd {
 #if SCCD_C2D_WARP_GRID_2D
             const dim3 gridsz = sccd_c2d_warp_grid(vertex_count, block.x);
 #else
-            dim3 gridsz((vertex_count * SCCD_WARP_SIZE + block.x - 1) / block.x);
+            dim3 gridsz((vertex_count * SCCD_C2D_LANE_GROUP + block.x - 1) / block.x);
 #endif
             detail::min_count_vf_kernel<S, T, I><<<gridsz, block>>>(
                 vertex_count, vaabbs, vertex_idx, faabbs, face_idx, face_element_stride,
@@ -1726,7 +1894,7 @@ namespace sccd {
 #if SCCD_C2D_WARP_GRID_2D
             const dim3 gridsz = sccd_c2d_warp_grid(vertex_count, block.x);
 #else
-            dim3 gridsz((vertex_count * SCCD_WARP_SIZE + block.x - 1) / block.x);
+            dim3 gridsz((vertex_count * SCCD_C2D_LANE_GROUP + block.x - 1) / block.x);
 #endif
             detail::min_collect_vf_kernel<S, T, I><<<gridsz, block>>>(
                 vertex_count, vaabbs, vertex_idx, faabbs, face_idx, face_element_stride,

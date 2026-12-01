@@ -94,7 +94,7 @@ namespace sccd {
          * Separate slots so that two buffers needed at the same time (for
          * example CUB temp storage and the sort's index array) never alias.
          */
-        enum class WorkspaceSlot { TempStorage = 0, SortIndex, Scratch, Count };
+        enum class WorkspaceSlot { TempStorage = 0, SortIndex, Scratch, NarrowPhaseToi, Count };
 
 #if defined(__HIP_PLATFORM_SPIRV__)
         void release_cached_memory();  // sccd_broadphase.cuh

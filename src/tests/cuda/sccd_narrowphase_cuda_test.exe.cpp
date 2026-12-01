@@ -464,6 +464,23 @@ namespace {
         return d;
     }
 
+    // Where the time-of-impact output lives. On AMD the narrow phase lowers it
+    // with the hardware double min, which only coarse-grained device memory is
+    // guaranteed to honour; for any other output it searches on an internal
+    // buffer and copies the result out. The other kinds exercise that path:
+    // if the copy or the check that chooses it were wrong, the sentinel the
+    // output is filled with would survive as a miss.
+    enum class ToiMem { Device, FineGrained, PinnedHost, Managed };
+
+    const char* toi_mem_name(const ToiMem m) {
+        switch (m) {
+            case ToiMem::FineGrained: return "fine-grained";
+            case ToiMem::PinnedHost: return "pinned host";
+            case ToiMem::Managed: return "managed";
+            default: return "device";
+        }
+    }
+
     struct DeviceScene {
         scalar_t* rows0[3] = {};
         scalar_t* rows1[3] = {};
@@ -474,9 +491,10 @@ namespace {
         idx_t* d_q0 = nullptr;
         idx_t* d_q1 = nullptr;
         scalar_t* d_toi = nullptr;
+        ToiMem toi_mem = ToiMem::Device;
         int nxe = 0;
 
-        void upload(const Scene& s) {
+        void upload(const Scene& s, const ToiMem mem = ToiMem::Device) {
             nxe = s.nxe;
             for (int d = 0; d < 3; ++d) {
                 rows0[d] = dup(s.p0[d]);
@@ -493,7 +511,39 @@ namespace {
 
             d_q0 = dup(s.q0);
             d_q1 = dup(s.q1);
-            SCCD_CUDA_CHECK(cudaMalloc(&d_toi, sizeof(scalar_t) * s.nq()));
+            toi_mem = mem;
+            const size_t toi_bytes = sizeof(scalar_t) * s.nq();
+            switch (mem) {
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+                case ToiMem::FineGrained:
+                    SCCD_CUDA_CHECK(hipExtMallocWithFlags((void**)&d_toi, toi_bytes, hipDeviceMallocFinegrained));
+                    break;
+                case ToiMem::PinnedHost:
+                    SCCD_CUDA_CHECK(hipHostMalloc((void**)&d_toi, toi_bytes, hipHostMallocDefault));
+                    break;
+                case ToiMem::Managed:
+                    SCCD_CUDA_CHECK(hipMallocManaged((void**)&d_toi, toi_bytes));
+                    break;
+#endif
+                default:
+                    SCCD_CUDA_CHECK(cudaMalloc(&d_toi, toi_bytes));
+                    break;
+            }
+            // Past max_toi, so an output the narrow phase never wrote reads as a miss.
+            const std::vector<scalar_t> sentinel(s.nq(), scalar_t(2) * kMaxToi);
+#if defined(SCCD_ENABLE_HIP)
+            SCCD_CUDA_CHECK(hipMemcpy(d_toi, sentinel.data(), toi_bytes, hipMemcpyDefault));
+#else
+            SCCD_CUDA_CHECK(cudaMemcpy(d_toi, sentinel.data(), toi_bytes, cudaMemcpyHostToDevice));
+#endif
+        }
+
+        void read_toi(std::vector<scalar_t>& toi) const {
+#if defined(SCCD_ENABLE_HIP)
+            SCCD_CUDA_CHECK(hipMemcpy(toi.data(), d_toi, sizeof(scalar_t) * toi.size(), hipMemcpyDefault));
+#else
+            SCCD_CUDA_CHECK(cudaMemcpy(toi.data(), d_toi, sizeof(scalar_t) * toi.size(), cudaMemcpyDeviceToHost));
+#endif
         }
 
         void free_all() {
@@ -507,6 +557,12 @@ namespace {
             cudaFree(d_elem);
             cudaFree(d_q0);
             cudaFree(d_q1);
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+            if (toi_mem == ToiMem::PinnedHost) {
+                (void)hipHostFree(d_toi);
+                return;
+            }
+#endif
             cudaFree(d_toi);
         }
     };
@@ -602,9 +658,12 @@ namespace {
 
     enum class Kind { VF, EE, VQ };
 
-    std::vector<scalar_t> device_run(const Scene& s, const Kind kind, const scalar_t tol) {
+    std::vector<scalar_t> device_run(const Scene& s,
+                                     const Kind kind,
+                                     const scalar_t tol,
+                                     const ToiMem mem = ToiMem::Device) {
         DeviceScene d;
-        d.upload(s);
+        d.upload(s, mem);
         switch (kind) {
             case Kind::VF:
                 sccd::device::narrow_phase_vf<scalar_t, idx_t>(s.nq(),
@@ -649,7 +708,7 @@ namespace {
         }
         SCCD_CUDA_CHECK(cudaDeviceSynchronize());
         std::vector<scalar_t> toi(s.nq());
-        SCCD_CUDA_CHECK(cudaMemcpy(toi.data(), d.d_toi, sizeof(scalar_t) * s.nq(), cudaMemcpyDeviceToHost));
+        d.read_toi(toi);
         d.free_all();
         return toi;
     }
@@ -739,6 +798,18 @@ int main() {
             // a broken one.
             bad += report(tlabel, touch, failing_runs ? worst : last);
         }
+
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+        // The output in memory the hardware min is not guaranteed on; see ToiMem.
+        set_mode(2);
+        for (const ToiMem mem : {ToiMem::FineGrained, ToiMem::PinnedHost, ToiMem::Managed}) {
+            char mlabel[128];
+            std::snprintf(mlabel, sizeof(mlabel), "device vertex-face  toi %s", toi_mem_name(mem));
+            bad += report(mlabel, vf, check(vf, device_run(vf, Kind::VF, tol, mem)));
+            std::snprintf(mlabel, sizeof(mlabel), "device edge-edge    toi %s", toi_mem_name(mem));
+            bad += report(mlabel, ee, check(ee, device_run(ee, Kind::EE, tol, mem)));
+        }
+#endif
 
         // Quads have one root-finder variant on each side and never consult the
         // mode enum, so running them per mode would measure the same code twice.

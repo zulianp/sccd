@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <climits>
 #include <limits>
+#include <type_traits>
 #include <algorithm>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include <thrust/reduce.h>
 
 #include "sccd_cuda_base.cuh"
+#include "sccd_device_workspace.cuh"
 #include "sccd_narrowphase_mode.hpp"
 #include "sccd_device_dfs_stack.cuh"
 #include "sccd_reduce.cuh"
@@ -79,14 +81,10 @@
 // three counters are adjacent words, so one 12-byte copy can serve both: the
 // last cursor read already follows the last launch. On MI300A a blocking copy
 // costs tens of microseconds of host latency, paid twice per narrow-phase call
-// (vertex-face and edge-edge), so it is on by default for HIP. CUDA keeps the
-// two copies it was measured with; set it to 1 there to try it.
+// (vertex-face and edge-edge). On by default for HIP and CUDA alike; 0 restores
+// the two copies.
 #ifndef SCCD_NP_FUSED_COUNTER_READ
-#if defined(SCCD_ENABLE_HIP)
 #define SCCD_NP_FUSED_COUNTER_READ 1
-#else
-#define SCCD_NP_FUSED_COUNTER_READ 0
-#endif
 #endif
 
 // Without a bound, nvcc budgets registers for the largest block it must support
@@ -103,8 +101,13 @@
 //
 // HIP reads a second argument as a minimum number of waves per execution unit,
 // which is a different quantity, so it is not passed there.
+// SCCD_NP_HIP_MIN_WAVES_PER_EU is that HIP quantity: set, the compiler caps the
+// registers so that many waves fit on each SIMD (4 waves allow 128 VGPRs, 5
+// allow 96). Unset by default, as on CUDA, for the same spill risk.
 #if defined(SCCD_NP_MIN_BLOCKS_PER_SM) && !defined(SCCD_ENABLE_HIP)
 #define SCCD_NP_LAUNCH_BOUNDS(N) __launch_bounds__(N, SCCD_NP_MIN_BLOCKS_PER_SM)
+#elif defined(SCCD_NP_HIP_MIN_WAVES_PER_EU) && defined(SCCD_ENABLE_HIP)
+#define SCCD_NP_LAUNCH_BOUNDS(N) __launch_bounds__(N, SCCD_NP_HIP_MIN_WAVES_PER_EU)
 #else
 #define SCCD_NP_LAUNCH_BOUNDS(N) __launch_bounds__(N)
 #endif
@@ -127,9 +130,27 @@ namespace sccd {
         template <typename T>
         static inline __device__ double atomic_min_toi(T* const address, const double value);
 
+        // The global bound through the hardware double min, read first
+        // (atomic_min_test_first). On an MI300A (ROCm 6.4.1, two repeats) the
+        // earliest-impact narrow phase ran 1.97x / 1.29x / 1.01x faster on
+        // armadillo-rollers / cloth-funnel / puffer-ball than with the CAS loop,
+        // and the per-pair narrow phase the same as before. On by default where
+        // HIP has the hardware min; define it to 0 for the loop everywhere. The
+        // address is the caller's output, which may be fine-grained memory, so
+        // narrow_phase_generic hands the kernels an internal coarse-grained
+        // buffer whenever the output is not plain device memory.
+#ifndef SCCD_HIP_HW_ATOMIC_MIN_GLOBAL
+#define SCCD_HIP_HW_ATOMIC_MIN_GLOBAL 1
+#endif
+#define SCCD_NP_TOI_HW_MIN (SCCD_HIP_HW_ATOMIC_MIN_GLOBAL && SCCD_HIP_HAS_UNSAFE_ATOMIC_MIN)
+
         template <>
         inline __device__ double atomic_min_toi<double>(double* const address, const double value) {
+#if SCCD_NP_TOI_HW_MIN
+            return device::atomic_min_test_first(address, value);
+#else
             return device::atomic_min(address, value);
+#endif
         }
 
         template <>
@@ -1596,7 +1617,18 @@ namespace sccd {
                 if (per_query) {
                     if (v < my_toi) my_toi = v;
                 } else {
-                    device::atomic_min(&s_toi, v);
+                    // One shared atomic per accept. Collecting a thread's accepts
+                    // in a register and reducing them across the wavefront once
+                    // per iteration (ballot, shuffle-min, one atomic from the
+                    // lowest lane) was measured on an MI300A (ROCm 6.4.1, two
+                    // repeats, earliest-impact narrow phase) and dropped: alone
+                    // 1.33x / 1.05x / 0.88x on armadillo-rollers / cloth-funnel /
+                    // puffer-ball, and with the global bound's hardware min
+                    // 1.95x / 1.15x / 0.88x against 1.97x / 1.29x / 1.01x for that
+                    // min alone. The bound then lands at the end of the iteration
+                    // instead of at the accept, and the pruning that costs is worth
+                    // more than the shared atomics saved.
+                    device::atomic_min_shared(&s_toi, v);
                 }
             };
             // Publish this thread's bound before it takes on another query, and
@@ -2124,7 +2156,7 @@ namespace sccd {
                                                           cur);
 
             if (seeded && accept && is_domain_valid<is_vf>(cur, s_toi, atol)) {
-                device::atomic_min(&s_toi, cur.tlower);
+                device::atomic_min_shared(&s_toi, cur.tlower);
             }
             __syncthreads();
 
@@ -2187,7 +2219,7 @@ namespace sccd {
 
                 if (active && level >= max_depth) {
                     if (is_domain_valid<is_vf>(cur, s_toi, atol)) {
-                        device::atomic_min(&s_toi, cur.tlower);
+                        device::atomic_min_shared(&s_toi, cur.tlower);
                     }
                     active = 0;
                 }
@@ -2198,7 +2230,7 @@ namespace sccd {
                 // t lower bound, which is early and therefore safe.
                 if (conservative && active && !tight_can_split<TC>(cur, atol)) {
                     if (is_domain_valid<is_vf>(cur, s_toi, atol)) {
-                        device::atomic_min(&s_toi, cur.tlower);
+                        device::atomic_min_shared(&s_toi, cur.tlower);
                     }
                     active = 0;
                 }
@@ -2235,11 +2267,11 @@ namespace sccd {
                     }
 
                     if (al) {
-                        device::atomic_min(&s_toi, left.tlower);
+                        device::atomic_min_shared(&s_toi, left.tlower);
                         cl = 0;
                     }
                     if (ar) {
-                        device::atomic_min(&s_toi, right.tlower);
+                        device::atomic_min_shared(&s_toi, right.tlower);
                         cr = 0;
                     }
 
@@ -2422,6 +2454,28 @@ namespace sccd {
             }
         }
 
+#if SCCD_NP_TOI_HW_MIN
+        /**
+         * \brief Whether the hardware double min is guaranteed to act on \p ptr.
+         *
+         * It is on coarse-grained device memory, which is what hipMalloc and
+         * hipMallocAsync return. It is not guaranteed on fine-grained memory:
+         * hipExtMallocWithFlags with hipDeviceMallocFinegrained or
+         * hipDeviceMallocUncached, pinned host memory, managed memory, and, on
+         * an APU, plain system memory. Anything the runtime does not describe as
+         * device memory with default allocation flags answers no.
+         */
+        inline bool toi_supports_hw_min(const void* const ptr) {
+            hipPointerAttribute_t attr{};
+            if (hipPointerGetAttributes(&attr, ptr) != hipSuccess) {
+                (void)hipGetLastError();  // an unknown pointer is an answer, not an error
+                return false;
+            }
+            return attr.type == hipMemoryTypeDevice && !attr.isManaged &&
+                   (attr.allocationFlags & (hipDeviceMallocFinegrained | hipDeviceMallocUncached)) == 0;
+        }
+#endif
+
         template <bool is_vf, bool conservative, typename T, typename I>
         int narrow_phase_generic(const size_t noverlaps,
                                  const I* const SCCD_RESTRICT overlap0,
@@ -2433,7 +2487,7 @@ namespace sccd {
                                  I** const SCCD_RESTRICT elements,
                                  // Output
                                  const T max_toi,
-                                 T* const SCCD_RESTRICT d_toi,
+                                 T* const SCCD_RESTRICT d_toi_out,
                                  const int max_depth,
                                  const T tol,
                                  const ToiOutput toi_output) {
@@ -2447,11 +2501,24 @@ namespace sccd {
             // function, neither documented. Nothing checked it, which is why it
             // survived.
             if (noverlaps == 0) return 0;
-            assert(d_toi != nullptr);
+            assert(d_toi_out != nullptr);
 
             // toi length: 1 for ToiOutput::Earliest (all candidates share toi[0]),
             //             noverlaps for ToiOutput::PerPair (one per candidate).
             const size_t toi_n = (toi_output == ToiOutput::Earliest) ? 1 : noverlaps;
+
+            // Where the kernels keep the time of impact. With the hardware min
+            // (SCCD_NP_TOI_HW_MIN) that has to be coarse-grained device memory:
+            // the caller's output when it is, otherwise an internal buffer whose
+            // result is copied out at the end. The search initialises it below,
+            // so nothing has to be copied in.
+#if SCCD_NP_TOI_HW_MIN
+            const bool toi_staged = std::is_same<T, double>::value && !toi_supports_hw_min(d_toi_out);
+            T* const SCCD_RESTRICT d_toi =
+                toi_staged ? workspace(WorkspaceSlot::NarrowPhaseToi).get_as<T>(toi_n) : d_toi_out;
+#else
+            T* const SCCD_RESTRICT d_toi = d_toi_out;
+#endif
 
             // SCCD_READ_ENV stringifies the variable name, so the local must
             // carry the prefixed spelling: a local named `alpha` would read a
@@ -2476,10 +2543,8 @@ namespace sccd {
             //
             // Any of these can be overridden via the matching env var.
             // ----------------------------------------------------------------
-            int dev = 0;
-            cudaGetDevice(&dev);
-            cudaDeviceProp prop{};
-            cudaGetDeviceProperties(&prop, dev);
+            // Cached: see device_properties() for why it is not queried per call.
+            const cudaDeviceProp& prop = device_properties();
 
             constexpr int N = SCCD_NP_THREADS_PER_BLOCK;
 #ifdef SCCD_NP_COUNT_BOXES
@@ -2948,6 +3013,15 @@ namespace sccd {
             gstack.level = g_level;
             gstack.qid = g_qid;
             gstack.cap = gstack_cap;
+
+#if SCCD_NP_TOI_HW_MIN
+            // The null stream, as the kernels, so the copy follows them and the
+            // caller sees the result on the terms it would have without staging.
+            // HIP-only code, hence the hip* names.
+            if (toi_staged) {
+                SCCD_CHECK_CUDA(hipMemcpyAsync(d_toi_out, d_toi, toi_n * sizeof(T), hipMemcpyDefault, 0));
+            }
+#endif
 
             SCCD_CUDA_LAST_ERROR();
 
