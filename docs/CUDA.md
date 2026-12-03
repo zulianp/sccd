@@ -74,25 +74,29 @@ SCCD keeps device memory between calls (scratch workspaces, the narrow phase's
 traversal stacks, the smesh integration's pool of step outputs,
 `SCCD_DEVICE_OUTPUT_POOL` in `sccd_device_output_pool.cuh`). It is freed as the
 program ends by an exit-time release that the first allocation arms
-(`sccd::device::cached_memory_allocated`, `sccd_broadphase.cuh`). The release
-also frees the memory of pool blocks that output buffers still hold, so that a
-buffer destroyed later, for example a global, has nothing left to free; one
-destroyed earlier frees its block itself. The caches have no destructors that
-free: a static destructor can run after the runtime's own exit-time teardown,
-where a free fails or faults. The release also covers an exit through
-`std::exit` after an error.
+(`sccd::device::cached_memory_allocated`, `sccd_broadphase.cuh`). The caches
+have no destructors that free: a static destructor can run after the runtime's
+own exit-time teardown, where a free fails or faults. The release also covers
+an exit through `std::exit` after an error.
 
 On CUDA and AMD the release is an exit handler registered with `std::atexit`
-after the first allocation, which runs before the runtime's teardown. Under
-chipStar such a handler runs too late: in SCCD's programs a free in it faults in
-`hipFree`'s device synchronisation (measured on Aurora, though a minimal HIP
-program's does not), so part of the runtime's exit-time teardown is registered
-after SCCD's first allocation. There the release is the destructor of a
-`thread_local` of the main thread, armed by the first allocation on the main
-thread; the main thread's `thread_local` destructors run before every exit
-handler and static destructor. A program whose main thread never calls SCCD
-calls `sccd::device::release_cached_memory()` itself before `main` returns;
-memory still held at exit is reported, one line per cache.
+after the first allocation, which runs before the runtime's teardown. A pool
+block that an output buffer still holds is left to that buffer's destructor, so
+a buffer read by a later destructor or a running thread keeps its memory.
+
+Under chipStar a free synchronises the device, which reads the calling thread's
+per-thread default queue, a `thread_local` of chipStar's; after that thread's
+`thread_local` destructors have run (an exit handler or static destructor on the
+exiting thread) the free faults. The first allocation on each thread therefore
+creates that queue and then a `thread_local` guard of SCCD's, destroyed before
+chipStar's. The main thread's guard is the exit-time release, which runs before
+every exit handler and static destructor and also frees the memory of pool blocks
+that output buffers still hold (such a buffer must not be read after it).
+Another thread's guard only marks that thread's runtime state gone. What is still
+held at exit (only other threads called SCCD, `std::exit` was called on another
+thread, or SCCD allocated after the release) is freed by the exit handler on a
+new thread, whose runtime state is whole; so is any free on a thread whose state
+is gone or after the handler has started.
 
 `sccd::device::release_cached_memory()` frees the same memory during a run; the
 next call into SCCD allocates again. A pool block that an output buffer still

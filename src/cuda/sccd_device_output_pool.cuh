@@ -20,6 +20,14 @@ namespace sccd {
 
         struct DeviceOutputPool;
 
+#if defined(__HIP_PLATFORM_SPIRV__)
+        // Frees a block's memory (DeviceBlock's destructor). Under chipStar the free must not run
+        // on a thread whose runtime state is gone, which this checks (sccd_broadphase.cu).
+        void free_device_block(void* ptr);
+#else
+        inline void free_device_block(void* ptr) { (void)cudaFree(ptr); }
+#endif
+
         /**
          * \brief A grow-only device block, shared by the pool slot that made it and
          * the buffers handed out on it. Freed when the last of them lets go.
@@ -28,10 +36,10 @@ namespace sccd {
             void* ptr{nullptr};
             size_t bytes{0};
             // A block with memory is on its pool's list (DeviceOutputPool::blocks), so that the
-            // exit-time release (release_at_exit) frees it even when only output buffers hold it,
-            // and its destructor, which may run after the runtime's teardown, then frees nothing.
-            // Linked and unlinked under the pool's mutex; pool is set when it is linked, before
-            // the block is shared.
+            // exit-time release under chipStar (release_at_exit) frees it even when only output
+            // buffers hold it, and its destructor, which may run after the runtime's teardown, then
+            // frees nothing. Linked and unlinked under the pool's mutex; pool is set when it is
+            // linked, before the block is shared.
             DeviceOutputPool* pool{nullptr};
             DeviceBlock* prev{nullptr};
             DeviceBlock* next{nullptr};
@@ -75,14 +83,16 @@ namespace sccd {
                 }
             }
 
+#if defined(__HIP_PLATFORM_SPIRV__)
             /**
-             * \brief The exit-time release: release(), then frees the memory of every block a
-             * buffer still holds and marks it (ptr null), so that the buffer's going later
-             * frees nothing.
+             * \brief The exit-time release under chipStar: release(), then frees the memory of
+             * every block a buffer still holds and marks it (ptr null), so that the buffer's going
+             * later frees nothing.
              *
              * Only for the release that runs as the program ends (sccd_broadphase.cuh), while the
              * runtime is whole: a buffer destroyed after it, after the runtime's own teardown,
-             * then has nothing to free. Such a buffer must not be read after it.
+             * then has nothing to free. Such a buffer must not be read after it. On CUDA and AMD
+             * the exit-time release is release(): a block a buffer holds is the buffer's to free.
              */
             void release_at_exit() {
                 release();
@@ -92,6 +102,7 @@ namespace sccd {
                     b->ptr = nullptr;
                 }
             }
+#endif
 
             /** \brief Bytes of device memory the pool's blocks hold, slot-held or not. */
             size_t held_bytes() {
@@ -103,15 +114,11 @@ namespace sccd {
 
             // Destroyed at exit after the exit-time release (it is constant-initialised in the
             // library, so its destructor is registered before any allocation registers that
-            // release), which has freed every block: nothing is left to free here. The blocks
-            // left are detached, as buffers destroyed after the pool must not take its mutex.
-            // Under chipStar a free here, after the runtime's exit-time teardown, would fault, so
-            // what a missed release left is only reported (sccd_broadphase.cu); elsewhere it is
-            // freed.
+            // release). The slots' blocks no buffer holds are freed; the blocks left are detached,
+            // as buffers destroyed after the pool must not take its mutex, and each is freed by
+            // the last buffer that holds it (under chipStar the exit-time release has freed them).
             ~DeviceOutputPool() {
-#if !defined(__HIP_PLATFORM_SPIRV__)
-                release_at_exit();
-#endif
+                release();
                 std::lock_guard<std::mutex> lock(mutex);
                 for (DeviceBlock* b = blocks; b; b = b->next) b->pool = nullptr;
                 blocks = nullptr;
@@ -119,19 +126,18 @@ namespace sccd {
         };
 
         // Unlinks the block and frees its memory if release_at_exit() has not. Never linked (its
-        // allocation failed) or detached at exit: nothing to do.
+        // allocation failed): nothing to do. Detached at exit (the pool is gone): only the free.
         inline DeviceBlock::~DeviceBlock() {
-            if (!pool) return;
-            void* own = nullptr;
-            {
+            void* own = ptr;
+            if (pool) {
                 std::lock_guard<std::mutex> lock(pool->mutex);
                 if (prev) prev->next = next;
                 else pool->blocks = next;
                 if (next) next->prev = prev;
                 own = ptr;
-                ptr = nullptr;
             }
-            if (own) (void)cudaFree(own);
+            ptr = nullptr;
+            if (own) free_device_block(own);
         }
 
         /**

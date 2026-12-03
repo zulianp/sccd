@@ -19,6 +19,9 @@
 #if defined(__HIP_PLATFORM_SPIRV__)
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#include <system_error>
+#include <thread>
 #if defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
 #include "smesh_context.hpp"
 #endif
@@ -977,79 +980,145 @@ namespace sccd {
 
         void release_dfs_stacks();  // sccd_narrowphase.cu
 
-        void release_cached_memory() {
+#if defined(__HIP_PLATFORM_SPIRV__)
+        void dfs_stack_bytes(size_t (&bytes)[2]);  // sccd_narrowphase.cu
+
+        // Under chipStar every device free synchronises the device, and with the per-thread
+        // default stream in use that reads the calling thread's default queue, a thread_local of
+        // chipStar's (hipFree, hipDeviceSynchronizeInternal in its CHIPBindings.cc). Once that
+        // thread_local is destroyed, as a thread ends or the exiting thread runs its thread_local
+        // destructors, a free on that thread faults. Exit handlers and static destructors run
+        // after the exiting thread's thread_local destructors, so they free on a new thread,
+        // whose runtime state is whole; chipStar's own teardown (a library destructor) runs after
+        // them.
+
+        // How this thread may free: kWhole, directly; kGone, its runtime state is gone (its
+        // ThreadExitGuard has run); kReleaseThread, the new thread an exit-time free runs on.
+        enum ThreadRuntime : unsigned char { kWhole = 0, kGone, kReleaseThread };
+        // Trivially destructible, so it is readable while the thread's thread_locals are destroyed.
+        static thread_local ThreadRuntime thread_runtime = kWhole;
+
+        // Set by the exit handler: from then on a thread that is not the release thread frees on
+        // a new thread, as it may be the exiting one.
+        static std::atomic<bool> exit_started{false};
+
+        static bool free_here() { return thread_runtime == kReleaseThread || (thread_runtime == kWhole && !exit_started.load()); }
+
+        // Runs fn here, or on a new thread when this thread may not free (free_here). False if no
+        // thread could be started; then nothing ran.
+        template <typename F>
+        static bool run_where_runtime_is_whole(F&& fn) {
+            if (free_here()) {
+                fn();
+                return true;
+            }
+            try {
+                std::thread([&fn] {
+                    thread_runtime = kReleaseThread;
+                    fn();
+                }).join();
+                return true;
+            } catch (const std::system_error&) {
+                return false;
+            }
+        }
+#endif
+
+        static void release_cached_memory_here() {
             for (int s = 0; s < static_cast<int>(WorkspaceSlot::Count); ++s) workspace(static_cast<WorkspaceSlot>(s)).release();
             release_dfs_stacks();
             detail::device_output_pool().release();
         }
 
-        // The exit-time release (cached_memory_allocated): what release_cached_memory() frees, and
-        // the memory of the pool blocks that output buffers still hold.
-        static void release_cached_memory_at_exit() {
-            release_cached_memory();
-            detail::device_output_pool().release_at_exit();
+        void release_cached_memory() {
+#if defined(__HIP_PLATFORM_SPIRV__)
+            if (!run_where_runtime_is_whole(&release_cached_memory_here)) {
+                fprintf(stderr, "sccd: release_cached_memory: no thread could be started to free the cached device memory\n");
+            }
+#else
+            release_cached_memory_here();
+#endif
         }
 
 #if defined(__HIP_PLATFORM_SPIRV__)
-        void dfs_stack_bytes(size_t (&bytes)[2]);  // sccd_narrowphase.cu
-
-        // Set once the main thread's exit-time release has run.
-        static std::atomic<bool> released_at_exit{false};
-
-        // Under chipStar the exit-time release runs in the destructor of a thread_local of the main
-        // thread, which runs before every exit handler and static destructor. An exit handler
-        // registered at the first allocation runs too late there: a free in it faults in hipFree's
-        // device synchronisation (sccd_broadphase.cuh).
-        struct MainThreadExitRelease {
-            ~MainThreadExitRelease() {
-                release_cached_memory_at_exit();
-                released_at_exit.store(true);
-            }
-        };
+        // The exit-time release under chipStar: what release_cached_memory() frees, and the memory
+        // of the pool blocks that output buffers still hold, which a buffer destroyed later, after
+        // chipStar's teardown, could not free.
+        static void release_cached_memory_at_exit() {
+            release_cached_memory_here();
+            detail::device_output_pool().release_at_exit();
+        }
 
         static bool on_main_thread() { return syscall(SYS_gettid) == getpid(); }
 
-        // What is still held at exit, which the release did not free: the main thread never called
-        // SCCD, or SCCD allocated after the release. Freeing it here could fault, so it is reported,
-        // one line per cache, without a runtime call.
-        static void report_unreleased_at_exit() {
-            const char* const why = released_at_exit.load() ? "was allocated after SCCD's exit-time release"
-                                                            : "was not freed: the main thread never called SCCD";
-            size_t workspaces = 0;
+        // Armed on each thread by its first allocation (cached_memory_allocated). Its constructor
+        // first uses the thread's per-thread default queue, which creates chipStar's thread_local
+        // if this thread has not yet, so that the guard, constructed after it, is destroyed before
+        // it: thread_local destructors run in reverse order of construction. On the main thread
+        // its destructor is the exit-time release, which runs at the end of main or in std::exit
+        // before every exit handler and static destructor, with the runtime whole; on another
+        // thread it only marks the thread's runtime state gone (thread_runtime), as that thread
+        // may end mid-run.
+        struct ThreadExitGuard {
+            ThreadExitGuard() { (void)hipStreamSynchronize(hipStreamPerThread); }
+            ~ThreadExitGuard() {
+                if (on_main_thread()) release_cached_memory_at_exit();
+                thread_runtime = kGone;
+            }
+        };
+
+        // Device memory SCCD's caches still hold, read without a runtime call.
+        static size_t cached_bytes(size_t (&held)[4]) {
+            held[0] = 0;
             for (int s = 0; s < static_cast<int>(WorkspaceSlot::Count); ++s) {
-                workspaces += workspace(static_cast<WorkspaceSlot>(s)).capacity();
+                held[0] += workspace(static_cast<WorkspaceSlot>(s)).capacity();
             }
             size_t stacks[2] = {0, 0};
             dfs_stack_bytes(stacks);
-            const size_t pool = detail::device_output_pool().held_bytes();
-            const struct {
-                const char* cache;
-                size_t bytes;
-            } held[] = {{"the device scratch workspaces", workspaces},
-                        {"the narrow phase's float traversal stack", stacks[0]},
-                        {"the narrow phase's double traversal stack", stacks[1]},
-                        {"the smesh integration's pool of step outputs", pool}};
-            for (const auto& h : held) {
-                if (h.bytes) {
-                    fprintf(stderr,
-                            "sccd: %zu bytes of device memory held by %s %s; under chipStar call "
-                            "sccd::device::release_cached_memory() before main returns\n",
-                            h.bytes,
-                            h.cache,
-                            why);
-                }
-            }
+            held[1] = stacks[0];
+            held[2] = stacks[1];
+            held[3] = detail::device_output_pool().held_bytes();
+            return held[0] + held[1] + held[2] + held[3];
         }
-#else
+#endif
+
         // Whether the exit handler is registered and has not started yet.
         static std::atomic<bool> exit_release_registered{false};
 
+        // The exit handler. On CUDA and AMD it frees what release_cached_memory() frees; a pool
+        // block an output buffer still holds is that buffer's to free, so that a buffer read by a
+        // later destructor or a thread still running is not freed under it. Under chipStar it
+        // runs the exit-time release, on a new thread, when memory is still held: the main thread
+        // never armed its guard (only other threads called SCCD), std::exit was called from
+        // another thread, or SCCD allocated after the guard's release.
         static void release_cached_memory_at_exit_handler() {
             // An allocation after this point (by a later exit handler or destructor) registers it again.
             exit_release_registered.store(false);
-            release_cached_memory_at_exit();
-        }
+#if defined(__HIP_PLATFORM_SPIRV__)
+            exit_started.store(true);
+            size_t held[4];
+            if (!cached_bytes(held)) return;
+            if (run_where_runtime_is_whole(&release_cached_memory_at_exit)) return;
+            const struct {
+                const char* cache;
+                size_t bytes;
+            } caches[] = {{"the device scratch workspaces", held[0]},
+                          {"the narrow phase's float traversal stack", held[1]},
+                          {"the narrow phase's double traversal stack", held[2]},
+                          {"the smesh integration's pool of step outputs", held[3]}};
+            for (const auto& c : caches) {
+                if (c.bytes) {
+                    fprintf(stderr,
+                            "sccd: %zu bytes of device memory held by %s were not freed at exit: no "
+                            "thread could be started to free them\n",
+                            c.bytes,
+                            c.cache);
+                }
+            }
+#else
+            release_cached_memory_here();
 #endif
+        }
 
         void cached_memory_allocated() {
 #if defined(__HIP_PLATFORM_SPIRV__)
@@ -1058,14 +1127,12 @@ namespace sccd {
             static const bool released_at_teardown = (smesh::at_context_teardown(&release_cached_memory), true);
             (void)released_at_teardown;
 #endif
-            static const bool reported_at_exit = (std::atexit(&report_unreleased_at_exit) == 0);
-            (void)reported_at_exit;
-            // On the main thread only: another thread's would release when that thread ends, mid-run.
-            if (on_main_thread()) {
-                thread_local MainThreadExitRelease release_at_main_thread_exit;
-                (void)release_at_main_thread_exit;
+            // Not on a thread whose runtime state is gone, nor on the release thread.
+            if (thread_runtime == kWhole) {
+                thread_local ThreadExitGuard guard;
+                (void)guard;
             }
-#else
+#endif
             if (exit_release_registered.load(std::memory_order_acquire) || exit_release_registered.exchange(true)) {
                 return;
             }
@@ -1074,7 +1141,6 @@ namespace sccd {
                 fflush(nullptr);
                 std::abort();
             }
-#endif
         }
 
     }  // namespace device
@@ -1083,6 +1149,14 @@ namespace sccd {
         DeviceOutputPool device_output_pool_;
 
         void device_output_pool_allocated() { device::cached_memory_allocated(); }
+
+#if defined(__HIP_PLATFORM_SPIRV__)
+        void free_device_block(void* ptr) {
+            if (!device::run_where_runtime_is_whole([ptr] { (void)cudaFree(ptr); })) {
+                fprintf(stderr, "sccd: %p: no thread could be started to free a pool block\n", ptr);
+            }
+        }
+#endif
     }  // namespace detail
 }  // namespace sccd
 

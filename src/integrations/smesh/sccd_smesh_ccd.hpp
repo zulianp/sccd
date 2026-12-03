@@ -62,7 +62,7 @@ namespace sccd {
         // sccd::device::release_cached_memory() drops its blocks (under chipStar
         // smesh::Context's teardown calls it, with SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN).
         // A block that a buffer handed out still holds is freed when that buffer
-        // goes, or by the exit-time release its allocation registers
+        // goes, or under chipStar by the exit-time release its allocation registers
         // (cached_memory_allocated, sccd_broadphase.cuh), whichever comes first.
 
         /**
