@@ -73,6 +73,10 @@ namespace sccd {
          * count that creeps up from case to case does not reallocate every time.
          * n == 0 returns what smesh does, a buffer with a null data pointer,
          * which the callers test for.
+         *
+         * The buffer must not be read after the exit-time release, which runs
+         * when main returns or std::exit is called and frees the block's memory
+         * even while a buffer holds it (cached_memory_allocated, sccd_broadphase.cuh).
          */
         template <typename T>
         smesh::SharedBuffer<T> pooled_device_buffer(const DeviceOutputSlot slot, const ptrdiff_t n) {
@@ -162,6 +166,12 @@ namespace sccd {
             return err;
         }
 
+        // On the device path the output buffers (here and those of broad_phase and narrow_phase)
+        // are pool blocks (SCCD_DEVICE_OUTPUT_POOL). A caller may keep them across steps and
+        // across sccd::device::release_cached_memory(), but must not read them after the
+        // exit-time release, which runs when main returns or std::exit is called
+        // (sccd::device::cached_memory_allocated, sccd_broadphase.cuh): it frees their memory,
+        // so that a buffer destroyed later, after the runtime's teardown, has nothing to free.
         int find_impact_times(const smesh::SharedBuffer<scalar_t*>& points_t0,
                               const smesh::SharedBuffer<scalar_t*>& points_t1,
                               smesh::SharedBuffer<smesh::idx_t>& v_overlap,

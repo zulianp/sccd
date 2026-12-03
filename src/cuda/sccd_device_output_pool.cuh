@@ -20,6 +20,14 @@ namespace sccd {
 
         struct DeviceOutputPool;
 
+#if defined(__HIP_PLATFORM_SPIRV__)
+        // Frees a block's memory (DeviceBlock's destructor). Under chipStar the free must not run
+        // on a thread whose runtime state is gone, which this checks (sccd_broadphase.cu).
+        void free_device_block(void* ptr);
+#else
+        inline void free_device_block(void* ptr) { (void)cudaFree(ptr); }
+#endif
+
         /**
          * \brief A grow-only device block, shared by the pool slot that made it and
          * the buffers handed out on it. Freed when the last of them lets go.
@@ -103,15 +111,11 @@ namespace sccd {
 
             // Destroyed at exit after the exit-time release (it is constant-initialised in the
             // library, so its destructor is registered before any allocation registers that
-            // release), which has freed every block: nothing is left to free here. The blocks
-            // left are detached, as buffers destroyed after the pool must not take its mutex.
-            // Under chipStar a free here, after the runtime's exit-time teardown, would fault, so
-            // what a missed release left is only reported (sccd_broadphase.cu); elsewhere it is
-            // freed.
+            // release), which has freed every block: the slots' blocks allocated since are freed
+            // here, and the blocks left are detached, as buffers destroyed after the pool must not
+            // take its mutex; one that still has memory is freed by the last buffer that holds it.
             ~DeviceOutputPool() {
-#if !defined(__HIP_PLATFORM_SPIRV__)
-                release_at_exit();
-#endif
+                release();
                 std::lock_guard<std::mutex> lock(mutex);
                 for (DeviceBlock* b = blocks; b; b = b->next) b->pool = nullptr;
                 blocks = nullptr;
@@ -119,19 +123,18 @@ namespace sccd {
         };
 
         // Unlinks the block and frees its memory if release_at_exit() has not. Never linked (its
-        // allocation failed) or detached at exit: nothing to do.
+        // allocation failed): nothing to do. Detached at exit (the pool is gone): only the free.
         inline DeviceBlock::~DeviceBlock() {
-            if (!pool) return;
-            void* own = nullptr;
-            {
+            void* own = ptr;
+            if (pool) {
                 std::lock_guard<std::mutex> lock(pool->mutex);
                 if (prev) prev->next = next;
                 else pool->blocks = next;
                 if (next) next->prev = prev;
                 own = ptr;
-                ptr = nullptr;
             }
-            if (own) (void)cudaFree(own);
+            ptr = nullptr;
+            if (own) free_device_block(own);
         }
 
         /**
