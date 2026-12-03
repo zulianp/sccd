@@ -158,13 +158,6 @@ namespace {
 
 int main(int argc, char** argv) {
     auto ctx = smesh::initialize(argc, argv);
-#if defined(SCCD_ENABLE_CUDA)
-    // The pipeline's cached device memory is freed before the context, as chipStar needs: an
-    // smesh without smesh::at_context_teardown does not do it (sccd_broadphase.cuh).
-    struct ReleaseCachedMemory {
-        ~ReleaseCachedMemory() { sccd::device::release_cached_memory(); }
-    } release_cached_memory_before_context;
-#endif
     auto comm = ctx->communicator();
 
     if (argc < 2) {

@@ -2605,6 +2605,8 @@ namespace sccd {
                 // iteration, and a pageable destination forces the driver
                 // through an extra bounce buffer each time.
                 SCCD_CHECK_CUDA(cudaHostAlloc(&gstack.host_counters, 4 * sizeof(int), cudaHostAllocDefault));
+                // The stack's arrays grow only once the counters exist, so this covers them too.
+                cached_memory_allocated();
             }
             // Two write cursors, one per buffer, and one deficit counter.
             int* const g_cursor[2] = {gstack.counters, gstack.counters + 1};
@@ -3277,6 +3279,17 @@ namespace sccd {
             persistent_dfs_stack<float>().release();
             persistent_dfs_stack<double>().release();
         }
+
+#if defined(__HIP_PLATFORM_SPIRV__)
+        // The device memory the traversal stacks hold, float and double (sccd_broadphase.cu).
+        void dfs_stack_bytes(size_t (&bytes)[2]) {
+            const auto held = [](const auto& stack, const size_t scalar) -> size_t {
+                return (stack.counters ? 4 * sizeof(int) : 0) + 2 * (size_t)stack.cap * (6 * scalar + 2 * sizeof(int));
+            };
+            bytes[0] = held(persistent_dfs_stack<float>(), sizeof(float));
+            bytes[1] = held(persistent_dfs_stack<double>(), sizeof(double));
+        }
+#endif
 
     }  // namespace device
 }  // namespace sccd

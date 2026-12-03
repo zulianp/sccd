@@ -796,7 +796,6 @@ namespace {
             const cudaError_t err = cudaDeviceSynchronize();
             if (err != cudaSuccess) {
                 std::cerr << "error: device work failed: " << cudaGetErrorString(err) << "\n";
-                sccd::device::release_cached_memory();
                 std::exit(3);
             }
         }
@@ -1648,13 +1647,6 @@ static constexpr const char* kCsvHeader =
 
 int main(int argc, char** argv) {
     auto ctx = smesh::initialize(argc, argv);
-#if defined(SCCD_ENABLE_CUDA)
-    // The pipeline's cached device memory is freed before the context, as chipStar needs: an
-    // smesh without smesh::at_context_teardown does not do it (sccd_broadphase.cuh).
-    struct ReleaseCachedMemory {
-        ~ReleaseCachedMemory() { sccd::device::release_cached_memory(); }
-    } release_cached_memory_before_context;
-#endif
     // --header prints the CSV schema and exits. A consumer that has to know the
     // column names should ask for them rather than keep its own copy: this file
     // and benchmark/scripts/bench.sh disagreed for long enough that every toi_*

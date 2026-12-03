@@ -5,9 +5,7 @@
 
 #include "sccd_gpu_runtime.h"
 
-#if defined(__HIP_PLATFORM_SPIRV__) && defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
-#include "smesh_context.hpp"
-#endif
+#include <type_traits>
 
 /**
  * \file
@@ -34,9 +32,6 @@
 
 namespace sccd {
     namespace device {
-#if defined(__HIP_PLATFORM_SPIRV__)
-        [[noreturn]] void unreleased_at_exit(const char* cache, size_t bytes);  // sccd_broadphase.cuh
-#endif
 
 
         // Shared-stack capacity for scalar type T.
@@ -219,23 +214,11 @@ namespace sccd {
             int* host_counters{nullptr};  // pinned staging for reading them back
             int cap{0};
 
-            // Under chipStar the destructor frees nothing: the cache is a static, destroyed at exit
-            // after chipStar's per-thread queue, through which its free synchronises, so a free
-            // there faults. The memory goes back with the process; release() and
-            // release_cached_memory() (sccd_broadphase.cuh) still free it while the runtime is whole.
-            // Holding memory then means nothing released it: the program stops with a message
-            // naming the cache (unreleased_at_exit) instead of leaking it.
-            ~PersistentDfsStack() {
-#if !defined(__HIP_PLATFORM_SPIRV__)
-                release();
-#else
-                if (tlower || tupper || ulower || uupper || vlower || vupper || level || qid || counters ||
-                    host_counters) {
-                    unreleased_at_exit("the narrow phase's traversal stack",
-                                       2 * (size_t)cap * (6 * sizeof(T) + 2 * sizeof(int)) + 4 * sizeof(int));
-                }
-#endif
-            }
+            // No destructor: the memory is freed by release(), release_cached_memory() or the
+            // exit-time release its allocation registers (cached_memory_allocated,
+            // sccd_broadphase.cuh), which runs while the runtime is whole. A static destructor
+            // could run after the runtime's teardown, where a free fails or faults; trivially
+            // destructible, the stacks also stay valid for that release.
 
             void release() {
                 // Nothing allocated, no runtime call: cudaFree(nullptr) creates the CUDA context (HIP's
@@ -262,19 +245,12 @@ namespace sccd {
             }
         };
 
-#if defined(__HIP_PLATFORM_SPIRV__)
-        void release_cached_memory();  // sccd_broadphase.cuh
-#endif
-
         // inline, not static: one stack per type for the program, which release_dfs_stacks reaches
         // from whichever translation unit uses it.
         template <typename T>
         inline PersistentDfsStack<T>& persistent_dfs_stack() {
-#if defined(__HIP_PLATFORM_SPIRV__) && defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
-            // Released at smesh::Context's teardown under chipStar (sccd_broadphase.cuh), not at exit.
-            static const bool released_at_teardown = (smesh::at_context_teardown(&release_cached_memory), true);
-            (void)released_at_teardown;
-#endif
+            static_assert(std::is_trivially_destructible<PersistentDfsStack<T>>::value,
+                          "freed by the exit-time release, not at static destruction");
             static PersistentDfsStack<T> stack;
             return stack;
         }

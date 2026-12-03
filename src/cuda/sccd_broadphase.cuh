@@ -83,31 +83,43 @@ namespace sccd {
 
 
         /// Frees the device memory the pipeline keeps between calls (its scratch workspaces and the
-        /// narrow phase's traversal stacks); the next call allocates it again. chipStar (HIP on
-        /// SPIR-V, Intel GPUs) faults when device memory is freed after main returns: its per-thread
-        /// queue, through which a free synchronises, is destroyed before static destructors and
-        /// atexit handlers run. So under chipStar the caches' destructors free nothing and the
-        /// memory goes back with the process; this call frees it while the runtime is whole. SCCD's
-        /// drivers call it before main returns and before std::exit, and with an smesh that has
-        /// smesh::at_context_teardown (SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN in sccd_config.hpp)
-        /// smesh::Context's destructor does. On CUDA and AMD the destructors free at exit as before;
-        /// the call is harmless there. It also releases the smesh integration's pool of step
-        /// outputs (SCCD_DEVICE_OUTPUT_POOL in sccd_smesh_ccd.hpp, its storage in
-        /// sccd_device_output_pool.cuh), which follows the same rules: a block no output buffer
-        /// holds is freed now, and one a buffer still holds is freed when that buffer goes.
-        /// Under chipStar, a buffer the smesh integration's pool handed out (a CCD's overlaps and
-        /// times of impact, or a caller's copy of one) has its memory freed by this call too, so
-        /// that nothing is left to free after main returns: it must not be read afterwards. A cache
-        /// destroyed still holding memory, because this was not called, stops the program with a
-        /// message (unreleased_at_exit) rather than leak it.
+        /// narrow phase's traversal stacks); the next call allocates it again. It also releases the
+        /// smesh integration's pool of step outputs (SCCD_DEVICE_OUTPUT_POOL in sccd_smesh_ccd.hpp,
+        /// its storage in sccd_device_output_pool.cuh): a block no output buffer holds is freed now,
+        /// and one a buffer still holds (a CCD's overlaps and times of impact, or a caller's copy)
+        /// keeps its contents and is freed when that buffer goes. The same on every platform.
+        ///
+        /// A program need not call it: the memory is freed as the program ends by the exit-time
+        /// release (cached_memory_allocated). With an smesh that has smesh::at_context_teardown
+        /// (SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN in sccd_config.hpp), smesh::Context's destructor
+        /// calls it under chipStar as well.
         void release_cached_memory();
 
-#if defined(__HIP_PLATFORM_SPIRV__)
-        /// Under chipStar: what a cache's destructor calls when it still holds device memory. Prints
-        /// the cache, its bytes and the remedy (release_cached_memory) and ends the program with
-        /// EXIT_FAILURE, so a missing release is a failure and not a silent leak.
-        [[noreturn]] void unreleased_at_exit(const char* cache, size_t bytes);
-#endif
+        /// Called by each cache (workspaces, traversal stacks, the output pool) after it allocated:
+        /// arms the exit-time release. That release frees what release_cached_memory() frees and
+        /// the memory of the pool blocks that output buffers still hold, so a buffer must not be
+        /// read after it; a buffer destroyed later finds its block's memory freed and frees nothing,
+        /// and one destroyed earlier frees its block itself. The caches have no destructors that
+        /// free: a static destructor can run after the runtime's own exit-time teardown, where a
+        /// free fails or faults.
+        ///
+        /// On CUDA and AMD the release is an exit handler (std::atexit), registered once until it
+        /// has run. Registered after an allocation succeeded, so after the runtime started, it runs
+        /// before the runtime's exit-time teardown (handlers and static destructors run in reverse
+        /// order of registration). An allocation after the release has run (by a later exit
+        /// handler or static destructor) registers it again, which C's exit calls too.
+        ///
+        /// Under chipStar an exit handler registered at the first allocation runs too late: in
+        /// SCCD's programs a free there faults in hipFree's device synchronisation (measured on
+        /// Aurora; a minimal HIP program's does not), so part of the runtime's exit-time teardown
+        /// is registered after SCCD's first allocation. There the release is the
+        /// destructor of a thread_local of the main thread, armed by the first allocation on that
+        /// thread: the main thread's thread_local destructors run, at the end of main or in
+        /// std::exit, before every exit handler and static destructor. Another thread's would run
+        /// when that thread ends, mid-run, so none is armed there. Memory still held at exit (the
+        /// main thread never called SCCD, or SCCD allocated after the release) is reported, one
+        /// line per cache, and not freed.
+        void cached_memory_allocated();
     }  // namespace device
 }  // namespace sccd
 

@@ -1,5 +1,6 @@
 #include "sccd_broadphase.cuh"
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,14 @@
 #include "sccd_device_workspace.cuh"
 #include "sccd_device_output_pool.cuh"
 #include "sccd_reduce.cuh"
+
+#if defined(__HIP_PLATFORM_SPIRV__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#if defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
+#include "smesh_context.hpp"
+#endif
+#endif
 
 #define SCCD_BP_N_WARPS_PER_BLOCK 8
 
@@ -974,41 +983,106 @@ namespace sccd {
             detail::device_output_pool().release();
         }
 
+        // The exit-time release (cached_memory_allocated): what release_cached_memory() frees, and
+        // the memory of the pool blocks that output buffers still hold.
+        static void release_cached_memory_at_exit() {
+            release_cached_memory();
+            detail::device_output_pool().release_at_exit();
+        }
+
 #if defined(__HIP_PLATFORM_SPIRV__)
-        void unreleased_at_exit(const char* const cache, const size_t bytes) {
-            fprintf(stderr,
-                    "sccd: %s is destroyed holding %zu bytes of device memory. Under chipStar a cache "
-                    "cannot free it there (after main returns a free faults), so it would leak: call "
-                    "sccd::device::release_cached_memory() before main returns (smesh::Context's "
-                    "destructor does it with smesh::at_context_teardown).\n",
-                    cache,
-                    bytes);
-            fflush(nullptr);
-            std::_Exit(EXIT_FAILURE);
+        void dfs_stack_bytes(size_t (&bytes)[2]);  // sccd_narrowphase.cu
+
+        // Set once the main thread's exit-time release has run.
+        static std::atomic<bool> released_at_exit{false};
+
+        // Under chipStar the exit-time release runs in the destructor of a thread_local of the main
+        // thread, which runs before every exit handler and static destructor. An exit handler
+        // registered at the first allocation runs too late there: a free in it faults in hipFree's
+        // device synchronisation (sccd_broadphase.cuh).
+        struct MainThreadExitRelease {
+            ~MainThreadExitRelease() {
+                release_cached_memory_at_exit();
+                released_at_exit.store(true);
+            }
+        };
+
+        static bool on_main_thread() { return syscall(SYS_gettid) == getpid(); }
+
+        // What is still held at exit, which the release did not free: the main thread never called
+        // SCCD, or SCCD allocated after the release. Freeing it here could fault, so it is reported,
+        // one line per cache, without a runtime call.
+        static void report_unreleased_at_exit() {
+            const char* const why = released_at_exit.load() ? "was allocated after SCCD's exit-time release"
+                                                            : "was not freed: the main thread never called SCCD";
+            size_t workspaces = 0;
+            for (int s = 0; s < static_cast<int>(WorkspaceSlot::Count); ++s) {
+                workspaces += workspace(static_cast<WorkspaceSlot>(s)).capacity();
+            }
+            size_t stacks[2] = {0, 0};
+            dfs_stack_bytes(stacks);
+            const size_t pool = detail::device_output_pool().held_bytes();
+            const struct {
+                const char* cache;
+                size_t bytes;
+            } held[] = {{"the device scratch workspaces", workspaces},
+                        {"the narrow phase's float traversal stack", stacks[0]},
+                        {"the narrow phase's double traversal stack", stacks[1]},
+                        {"the smesh integration's pool of step outputs", pool}};
+            for (const auto& h : held) {
+                if (h.bytes) {
+                    fprintf(stderr,
+                            "sccd: %zu bytes of device memory held by %s %s; under chipStar call "
+                            "sccd::device::release_cached_memory() before main returns\n",
+                            h.bytes,
+                            h.cache,
+                            why);
+                }
+            }
+        }
+#else
+        // Whether the exit handler is registered and has not started yet.
+        static std::atomic<bool> exit_release_registered{false};
+
+        static void release_cached_memory_at_exit_handler() {
+            // An allocation after this point (by a later exit handler or destructor) registers it again.
+            exit_release_registered.store(false);
+            release_cached_memory_at_exit();
         }
 #endif
+
+        void cached_memory_allocated() {
+#if defined(__HIP_PLATFORM_SPIRV__)
+#if defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
+            // smesh::Context's teardown releases too, when the context goes (sccd_broadphase.cuh).
+            static const bool released_at_teardown = (smesh::at_context_teardown(&release_cached_memory), true);
+            (void)released_at_teardown;
+#endif
+            static const bool reported_at_exit = (std::atexit(&report_unreleased_at_exit) == 0);
+            (void)reported_at_exit;
+            // On the main thread only: another thread's would release when that thread ends, mid-run.
+            if (on_main_thread()) {
+                thread_local MainThreadExitRelease release_at_main_thread_exit;
+                (void)release_at_main_thread_exit;
+            }
+#else
+            if (exit_release_registered.load(std::memory_order_acquire) || exit_release_registered.exchange(true)) {
+                return;
+            }
+            if (std::atexit(&release_cached_memory_at_exit_handler) != 0) {
+                fprintf(stderr, "sccd: std::atexit failed: SCCD's cached device memory would not be freed at exit\n");
+                fflush(nullptr);
+                std::abort();
+            }
+#endif
+        }
 
     }  // namespace device
 
     namespace detail {
         DeviceOutputPool device_output_pool_;
 
-        static void release_device_output_pool() { device_output_pool_.release(); }
-
-        void device_output_pool_allocated() {
-#if defined(__HIP_PLATFORM_SPIRV__)
-#if defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
-            // Released at smesh::Context's teardown under chipStar (sccd_broadphase.cuh), not at exit.
-            static const bool released_at_teardown =
-                    (smesh::at_context_teardown(&device::release_cached_memory), true);
-            (void)released_at_teardown;
-#endif
-#else
-            // Registered now, after the runtime started, so it runs before the runtime's exit teardown.
-            static const bool released_at_exit = (std::atexit(&release_device_output_pool) == 0);
-            (void)released_at_exit;
-#endif
-        }
+        void device_output_pool_allocated() { device::cached_memory_allocated(); }
     }  // namespace detail
 }  // namespace sccd
 
