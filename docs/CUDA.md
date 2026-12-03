@@ -81,6 +81,10 @@ allocates again. SCCD's drivers do so. With smesh, an smesh that has
 `smesh::at_context_teardown` calls it when its context is destroyed
 (`SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN` in `sccd_config.hpp`). On CUDA and AMD the
 destructors free at exit as before, and the call is harmless.
+The same holds for the smesh integration's pool of step outputs
+(`SCCD_DEVICE_OUTPUT_POOL`, `sccd_device_output_pool.cuh`): the call drops the
+pool's blocks, and a block that an output buffer still holds is freed when that
+buffer goes.
 
 chipStar knows only the memory it allocated. Device arrays passed to SCCD come
 from `hipMalloc` (or `hipMallocManaged`): chipStar's copies refuse any other

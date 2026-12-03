@@ -48,12 +48,8 @@
 #endif
 
 #if defined(SCCD_ENABLE_CUDA)
-namespace sccd {
-    namespace detail {
-        /** \brief The outputs a device step allocates, one pool slot each. */
-        enum DeviceOutputSlot { kFOverlap = 0, kVOverlap, kE0Overlap, kE1Overlap, kVfTois, kEeTois, kNumDeviceOutputSlots };
-    }  // namespace detail
-}  // namespace sccd
+// The slots of the output pool and its storage, which release_cached_memory frees.
+#include "sccd_device_output_pool.cuh"
 #endif
 
 #if defined(SCCD_ENABLE_CUDA) && SCCD_DEVICE_OUTPUT_POOL
@@ -62,28 +58,12 @@ namespace sccd {
 
 namespace sccd {
     namespace detail {
-        struct DeviceBlock {
-            void* ptr{nullptr};
-            size_t bytes{0};
-            ~DeviceBlock() {
-                if (ptr) (void)cudaFree(ptr);
-            }
-        };
-
-        struct DeviceOutputPool {
-            std::mutex mutex;
-            std::shared_ptr<DeviceBlock> slots[kNumDeviceOutputSlots];
-        };
-
-        // Never destroyed: freeing device memory from a static destructor
-        // would run after the GPU runtime has been torn down at exit (under
-        // chipStar it faults). sccd::device::release_cached_memory() does not
-        // reach it either: its blocks are held by the output buffers handed out,
-        // and go when a larger one replaces them or with the process.
-        inline DeviceOutputPool& device_output_pool() {
-            static DeviceOutputPool* pool = new DeviceOutputPool();
-            return *pool;
-        }
+        // The pool (sccd_device_output_pool.cuh) is a static of the device library.
+        // sccd::device::release_cached_memory() drops its blocks (under chipStar
+        // smesh::Context's teardown calls it, with SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN),
+        // and off chipStar so does an exit handler registered at its first
+        // allocation. A block that a buffer handed out still holds is freed when
+        // that buffer goes.
 
         /**
          * \brief A zero-filled device buffer of \p n elements on \p slot's block.
@@ -116,6 +96,7 @@ namespace sccd {
                     }
                     fresh->bytes = want;
                     s = fresh;
+                    device_output_pool_allocated();
                 }
                 block = s;
             }

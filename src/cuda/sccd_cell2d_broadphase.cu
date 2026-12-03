@@ -124,14 +124,17 @@ namespace sccd {
                 static constexpr int kMax = 32;
                 std::mutex mutex;
                 int n = 0;
-                const void* table[kMax];
-                void* rows[kMax][2 * SCCD_DIM];
+                const void* table[kMax] = {};
+                void* rows[kMax][2 * SCCD_DIM] = {};
             };
 
-            SoaRowsRegistry& soa_rows_registry() {
-                static SoaRowsRegistry* r = new SoaRowsRegistry();  // never destroyed, like the runtime it outlives
-                return *r;
-            }
+            // No heap allocation: a namespace-scope object, initialised before any
+            // code runs (std::mutex's constructor is constexpr), whose destructor (a
+            // no-op where std::mutex has a trivial one) is registered when the
+            // library loads, so it runs after those of the CCDs that unregister here.
+            SoaRowsRegistry soa_rows_registry_;
+
+            SoaRowsRegistry& soa_rows_registry() { return soa_rows_registry_; }
 
             bool lookup_soa_rows(const void* device_table, void** out) {
                 SoaRowsRegistry& r = soa_rows_registry();
