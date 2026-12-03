@@ -1,6 +1,7 @@
 #include "sccd_narrowphase_vq.cuh"
 
 #include "sccd_cuda_base.cuh"
+#include "sccd_device_free.cuh"
 #include "sccd_tolerance.hpp"
 
 #include <cfloat>
@@ -679,7 +680,7 @@ namespace sccd {
             }
 
             SCCD_CHECK_CUDA(cudaDeviceSynchronize());
-            SCCD_CHECK_CUDA(cudaFree(d_shared));
+            SCCD_CHECK_CUDA(free_device(d_shared));
             return 0;
         }
 

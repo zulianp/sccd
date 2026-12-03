@@ -3,6 +3,7 @@
 
 #include "sccd_base.hpp"
 
+#include "sccd_device_free.cuh"
 #include "sccd_gpu_runtime.h"
 
 #include <type_traits>
@@ -228,16 +229,16 @@ namespace sccd {
                     !host_counters) {
                     return;
                 }
-                cudaFree(tlower);
-                cudaFree(tupper);
-                cudaFree(ulower);
-                cudaFree(uupper);
-                cudaFree(vlower);
-                cudaFree(vupper);
-                cudaFree(level);
-                cudaFree(qid);
-                cudaFree(counters);
-                cudaFreeHost(host_counters);
+                free_device(tlower);
+                free_device(tupper);
+                free_device(ulower);
+                free_device(uupper);
+                free_device(vlower);
+                free_device(vupper);
+                free_device(level);
+                free_device(qid);
+                free_device(counters);
+                free_pinned_host(host_counters);
                 tlower = tupper = ulower = uupper = vlower = vupper = nullptr;
                 level = qid = counters = nullptr;
                 host_counters = nullptr;
