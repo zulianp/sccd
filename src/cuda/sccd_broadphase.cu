@@ -12,6 +12,7 @@
 #include "sccd_cuda_base.cuh"
 
 #include "sccd_device_workspace.cuh"
+#include "sccd_device_output_pool.cuh"
 #include "sccd_reduce.cuh"
 
 #define SCCD_BP_N_WARPS_PER_BLOCK 8
@@ -970,9 +971,31 @@ namespace sccd {
         void release_cached_memory() {
             for (int s = 0; s < static_cast<int>(WorkspaceSlot::Count); ++s) workspace(static_cast<WorkspaceSlot>(s)).release();
             release_dfs_stacks();
+            detail::device_output_pool().release();
         }
 
     }  // namespace device
+
+    namespace detail {
+        DeviceOutputPool device_output_pool_;
+
+        static void release_device_output_pool() { device_output_pool_.release(); }
+
+        void device_output_pool_allocated() {
+#if defined(__HIP_PLATFORM_SPIRV__)
+#if defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
+            // Released at smesh::Context's teardown under chipStar (sccd_broadphase.cuh), not at exit.
+            static const bool released_at_teardown =
+                    (smesh::at_context_teardown(&device::release_cached_memory), true);
+            (void)released_at_teardown;
+#endif
+#else
+            // Registered now, after the runtime started, so it runs before the runtime's exit teardown.
+            static const bool released_at_exit = (std::atexit(&release_device_output_pool) == 0);
+            (void)released_at_exit;
+#endif
+        }
+    }  // namespace detail
 }  // namespace sccd
 
 #define SCCD_BP_INSTANTIATE_CHOOSE_AXIS(T)             \

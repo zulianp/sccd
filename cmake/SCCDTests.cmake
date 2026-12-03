@@ -156,7 +156,7 @@ endif()
 
 # CUDA tests that also need smesh. Registering these on SCCD_ENABLE_CUDA alone
 # meant a CUDA build without smesh failed to compile them.
-set(SCCD_CUDA_SMESH_TESTS sccd_mesh_cuda_test)
+set(SCCD_CUDA_SMESH_TESTS sccd_mesh_cuda_test sccd_output_pool_cuda_test)
 
 # CUDA tests that take arguments, and so must not be registered bare.
 #
