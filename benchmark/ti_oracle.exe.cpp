@@ -46,6 +46,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -137,8 +138,6 @@ namespace {
             /* 3, not 2: 2 is the conservativeness gate's failure code, and CI has */              \
             /* to be able to tell "the GPU broke the invariant" from "the GPU was  */              \
             /* not there". */                                                                      \
-            sccd::device::release_cached_memory();                                                 \
-            release_device_slots();                                                                \
             std::exit(3);                                                                          \
         }                                                                                         \
     } while (0)
@@ -168,9 +167,9 @@ namespace {
         return on;
     }
 
-    // The pool's slots. release_device_slots frees them; main calls it before it returns and the
-    // failure paths before std::exit. Off chipStar the destructor frees what is left at exit; under
-    // chipStar it frees nothing, since a free after main returns faults (sccd_broadphase.cuh).
+    // The pool's slots. release_device_slots frees them, in an exit handler registered at the first
+    // allocation, as SCCD's own caches are (sccd::device::cached_memory_allocated in
+    // sccd_broadphase.cuh). No destructor: a static's could run after the runtime's teardown.
     struct DeviceSlots {
         struct Slot {
             void* ptr = nullptr;
@@ -184,19 +183,8 @@ namespace {
                 s = Slot{};
             }
         }
-
-        // Under chipStar memory still held here means no release ran: the program stops with a
-        // message naming the slots (sccd::device::unreleased_at_exit) instead of leaking them.
-        ~DeviceSlots() {
-#if !defined(__HIP_PLATFORM_SPIRV__)
-            release();
-#else
-            std::size_t held = 0;
-            for (const Slot& s : slots) held += s.ptr ? s.bytes : 0;
-            if (held) sccd::device::unreleased_at_exit("ti_oracle's pooled device buffers", held);
-#endif
-        }
     };
+    static_assert(std::is_trivially_destructible<DeviceSlots>::value, "freed by release_device_slots");
 
     DeviceSlots& device_slots() {
         static DeviceSlots slots;
@@ -213,6 +201,15 @@ namespace {
             s.ptr = nullptr;
             ORACLE_CUDA_CHECK(cudaMalloc(&s.ptr, bytes));
             s.bytes = bytes;
+            // After the runtime started, so the handler runs before its exit-time teardown.
+            static bool released_at_exit = false;
+            if (!released_at_exit) {
+                released_at_exit = true;
+                if (std::atexit(&release_device_slots) != 0) {
+                    std::fprintf(stderr, "ti_oracle: std::atexit failed\n");
+                    std::abort();
+                }
+            }
         }
         return s.ptr;
     }
@@ -737,16 +734,6 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) {
-#ifdef SCCD_ENABLE_CUDA
-    // The pipeline's cached device memory is freed before main returns, as chipStar needs
-    // (sccd_broadphase.cuh); the failure paths release it before std::exit.
-    struct ReleaseCachedMemory {
-        ~ReleaseCachedMemory() {
-            sccd::device::release_cached_memory();
-            release_device_slots();
-        }
-    } release_cached_memory_at_return;
-#endif
     Options opt;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

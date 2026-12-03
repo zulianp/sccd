@@ -14,12 +14,6 @@
 // nothing of smesh.
 
 namespace sccd {
-#if defined(__HIP_PLATFORM_SPIRV__)
-    namespace device {
-        [[noreturn]] void unreleased_at_exit(const char* cache, size_t bytes);  // sccd_broadphase.cuh
-    }  // namespace device
-#endif
-
     namespace detail {
         /** \brief The outputs a device step allocates, one pool slot each. */
         enum DeviceOutputSlot { kFOverlap = 0, kVOverlap, kE0Overlap, kE1Overlap, kVfTois, kEeTois, kNumDeviceOutputSlots };
@@ -33,29 +27,21 @@ namespace sccd {
         struct DeviceBlock {
             void* ptr{nullptr};
             size_t bytes{0};
-#if defined(__HIP_PLATFORM_SPIRV__)
-            // Under chipStar a block with memory is on its pool's list (DeviceOutputPool::blocks),
-            // so that release() frees it even when only output buffers hold it, and its destructor,
-            // which may run after main returns, then frees nothing. Linked and unlinked under the
-            // pool's mutex; pool is set when it is linked, before the block is shared.
+            // A block with memory is on its pool's list (DeviceOutputPool::blocks), so that the
+            // exit-time release (release_at_exit) frees it even when only output buffers hold it,
+            // and its destructor, which may run after the runtime's teardown, then frees nothing.
+            // Linked and unlinked under the pool's mutex; pool is set when it is linked, before
+            // the block is shared.
             DeviceOutputPool* pool{nullptr};
             DeviceBlock* prev{nullptr};
             DeviceBlock* next{nullptr};
             inline ~DeviceBlock();
-#else
-            ~DeviceBlock() {
-                if (ptr) (void)cudaFree(ptr);
-            }
-#endif
         };
 
         struct DeviceOutputPool {
             std::mutex mutex;
             std::shared_ptr<DeviceBlock> slots[kNumDeviceOutputSlots];
-
-#if defined(__HIP_PLATFORM_SPIRV__)
             DeviceBlock* blocks{nullptr};  // every block that has memory, slot-held or not
-#endif
 
             DeviceOutputPool() = default;
             DeviceOutputPool(const DeviceOutputPool&) = delete;
@@ -64,17 +50,13 @@ namespace sccd {
             /**
              * \brief Records a block that has just been given memory. Call with mutex held.
              *
-             * Under chipStar it joins the list release() frees; elsewhere nothing.
+             * It joins the list release_at_exit() frees.
              */
             void track(DeviceBlock& block) {
-#if defined(__HIP_PLATFORM_SPIRV__)
                 block.pool = this;
                 block.next = blocks;
                 if (blocks) blocks->prev = &block;
                 blocks = &block;
-#else
-                (void)block;
-#endif
             }
 
             /**
@@ -85,52 +67,58 @@ namespace sccd {
              * allocates again. No runtime call when the pool holds nothing.
              */
             void release() {
-                // Under chipStar a block a buffer still holds is freed here too, slot-held or
-                // not, and marked (ptr null), so that the buffer's going, possibly after main
-                // returns, frees nothing: such a buffer must not be dereferenced after
-                // release_cached_memory(). The dropped blocks are destroyed after the lock,
-                // as their destructors take it.
+                // The dropped blocks are destroyed after the lock, as their destructors take it.
                 std::shared_ptr<DeviceBlock> dropped[kNumDeviceOutputSlots];
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     for (int s = 0; s < kNumDeviceOutputSlots; ++s) dropped[s] = std::move(slots[s]);
-#if defined(__HIP_PLATFORM_SPIRV__)
-                    for (DeviceBlock* b = blocks; b; b = b->next) {
-                        if (b->ptr) (void)cudaFree(b->ptr);
-                        b->ptr = nullptr;
-                    }
-#endif
                 }
             }
 
-            // Released before this runs: by release_cached_memory() (sccd_broadphase.cuh),
-            // which SCCD's drivers call before main returns and, under chipStar,
-            // smesh::Context's teardown (SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN); otherwise,
-            // off chipStar, by the exit handler that device_output_pool_allocated
-            // registers. The slots are empty then and this is a no-op. A still-held
-            // block is not freed here under chipStar, as in ~DeviceWorkspace
-            // (sccd_device_workspace.cuh): the pool is a static destroyed at exit, after
-            // chipStar's per-thread queue through which a free synchronises.
-            // Under chipStar, memory still held here means no release ran: it cannot be
-            // freed now, so the program is stopped with a message naming the pool rather
-            // than left to leak it. Released, the blocks left are detached, as buffers
-            // destroyed after the pool must not take its mutex.
-            ~DeviceOutputPool() {
-#if defined(__HIP_PLATFORM_SPIRV__)
+            /**
+             * \brief The exit-time release: release(), then frees the memory of every block a
+             * buffer still holds and marks it (ptr null), so that the buffer's going later
+             * frees nothing.
+             *
+             * Only for the release that runs as the program ends (sccd_broadphase.cuh), while the
+             * runtime is whole: a buffer destroyed after it, after the runtime's own teardown,
+             * then has nothing to free. Such a buffer must not be read after it.
+             */
+            void release_at_exit() {
+                release();
+                std::lock_guard<std::mutex> lock(mutex);
+                for (DeviceBlock* b = blocks; b; b = b->next) {
+                    if (b->ptr) (void)cudaFree(b->ptr);
+                    b->ptr = nullptr;
+                }
+            }
+
+            /** \brief Bytes of device memory the pool's blocks hold, slot-held or not. */
+            size_t held_bytes() {
                 std::lock_guard<std::mutex> lock(mutex);
                 size_t held = 0;
                 for (DeviceBlock* b = blocks; b; b = b->next) held += b->ptr ? b->bytes : 0;
-                if (held) device::unreleased_at_exit("the smesh integration's pool of step outputs", held);
+                return held;
+            }
+
+            // Destroyed at exit after the exit-time release (it is constant-initialised in the
+            // library, so its destructor is registered before any allocation registers that
+            // release), which has freed every block: nothing is left to free here. The blocks
+            // left are detached, as buffers destroyed after the pool must not take its mutex.
+            // Under chipStar a free here, after the runtime's exit-time teardown, would fault, so
+            // what a missed release left is only reported (sccd_broadphase.cu); elsewhere it is
+            // freed.
+            ~DeviceOutputPool() {
+#if !defined(__HIP_PLATFORM_SPIRV__)
+                release_at_exit();
+#endif
+                std::lock_guard<std::mutex> lock(mutex);
                 for (DeviceBlock* b = blocks; b; b = b->next) b->pool = nullptr;
                 blocks = nullptr;
-#else
-                release();
-#endif
             }
         };
 
-#if defined(__HIP_PLATFORM_SPIRV__)
-        // Unlinks the block and frees its memory if release() has not. Never linked (its
+        // Unlinks the block and frees its memory if release_at_exit() has not. Never linked (its
         // allocation failed) or detached at exit: nothing to do.
         inline DeviceBlock::~DeviceBlock() {
             if (!pool) return;
@@ -145,7 +133,6 @@ namespace sccd {
             }
             if (own) (void)cudaFree(own);
         }
-#endif
 
         /**
          * \brief The process's pool of step outputs.
@@ -160,15 +147,9 @@ namespace sccd {
         inline DeviceOutputPool& device_output_pool() { return device_output_pool_; }
 
         /**
-         * \brief Called after the pool has allocated a block; registers its release once.
-         *
-         * Off chipStar, an exit handler that releases the pool. It is registered
-         * after the runtime has started (an allocation just succeeded), so it runs
-         * before the runtime's own exit-time teardown, while a free still works; a
-         * static constructed earlier would be destroyed after it. Under chipStar
-         * with SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN, release_cached_memory() with
-         * smesh::Context's teardown instead. Off the hot path: only when a block is
-         * (re)allocated.
+         * \brief Called after the pool has allocated a block: registers the exit-time release
+         * (sccd::device::cached_memory_allocated, sccd_broadphase.cuh). Off the hot path: only
+         * when a block is (re)allocated.
          */
         void device_output_pool_allocated();
     }  // namespace detail

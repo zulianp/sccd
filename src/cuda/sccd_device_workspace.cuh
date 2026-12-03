@@ -2,19 +2,13 @@
 #define SCCD_DEVICE_WORKSPACE_CUH
 
 #include <cstddef>
+#include <type_traits>
 
 #include "sccd_cuda_base.cuh"
 
-#if defined(__HIP_PLATFORM_SPIRV__) && defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
-#include "smesh_context.hpp"
-#endif
-
 namespace sccd {
     namespace device {
-
-#if defined(__HIP_PLATFORM_SPIRV__)
-        [[noreturn]] void unreleased_at_exit(const char* cache, size_t bytes);  // sccd_broadphase.cuh
-#endif
+        void cached_memory_allocated();  // sccd_broadphase.cuh
 
         /**
          * \brief A grow-only device scratch buffer that outlives a single call.
@@ -35,19 +29,11 @@ namespace sccd {
             DeviceWorkspace(const DeviceWorkspace&) = delete;
             DeviceWorkspace& operator=(const DeviceWorkspace&) = delete;
 
-            // Under chipStar the destructor frees nothing: the cache is a static, destroyed at exit
-            // after chipStar's per-thread queue, through which its free synchronises, so a free
-            // there faults. The memory goes back with the process; release() and
-            // release_cached_memory() (sccd_broadphase.cuh) still free it while the runtime is whole.
-            // Holding memory then means nothing released it: the program stops with a message
-            // naming the cache (unreleased_at_exit) instead of leaking it.
-            ~DeviceWorkspace() {
-#if !defined(__HIP_PLATFORM_SPIRV__)
-                release();
-#else
-                if (data_) unreleased_at_exit("a device scratch workspace", capacity_);
-#endif
-            }
+            // No destructor: the memory is freed by release(), release_cached_memory() or the
+            // exit-time release its allocation registers (cached_memory_allocated,
+            // sccd_broadphase.cuh), which runs while the runtime is whole. A static destructor
+            // could run after the runtime's teardown, where a free fails or faults; trivially
+            // destructible, the workspaces also stay valid for that release.
 
             /**
              * \brief Pointer to at least \p bytes of device scratch.
@@ -75,6 +61,7 @@ namespace sccd {
                     }
                     SCCD_CHECK_CUDA(cudaMalloc(&data_, new_capacity));
                     capacity_ = new_capacity;
+                    cached_memory_allocated();
                 }
 
                 return data_;
@@ -109,16 +96,10 @@ namespace sccd {
          */
         enum class WorkspaceSlot { TempStorage = 0, SortIndex, Scratch, NarrowPhaseToi, Count };
 
-#if defined(__HIP_PLATFORM_SPIRV__)
-        void release_cached_memory();  // sccd_broadphase.cuh
-#endif
+        static_assert(std::is_trivially_destructible<DeviceWorkspace>::value,
+                      "freed by the exit-time release, not at static destruction");
 
         inline DeviceWorkspace& workspace(const WorkspaceSlot slot) {
-#if defined(__HIP_PLATFORM_SPIRV__) && defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
-            // Released at smesh::Context's teardown under chipStar (sccd_broadphase.cuh), not at exit.
-            static const bool released_at_teardown = (smesh::at_context_teardown(&release_cached_memory), true);
-            (void)released_at_teardown;
-#endif
             static DeviceWorkspace slots[static_cast<int>(WorkspaceSlot::Count)];
             return slots[static_cast<int>(slot)];
         }

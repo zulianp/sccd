@@ -52,14 +52,6 @@
 #include "sccd_device_output_pool.cuh"
 #endif
 
-#if defined(SCCD_ENABLE_CUDA) && defined(__HIP_PLATFORM_SPIRV__) && !defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
-// Under chipStar the CCD's cached device memory (workspaces, traversal stacks, the output pool) can
-// only be freed before main returns, and with smesh the defined point is smesh::Context's teardown.
-// Without it nothing would free that memory in a program that does not call
-// sccd::device::release_cached_memory() itself.
-#error "chipStar (SPIR-V) needs an smesh with smesh::at_context_teardown (SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN, sccd_config.hpp) for the smesh integration"
-#endif
-
 #if defined(SCCD_ENABLE_CUDA) && SCCD_DEVICE_OUTPUT_POOL
 #include <memory>
 #include <mutex>
@@ -68,10 +60,10 @@ namespace sccd {
     namespace detail {
         // The pool (sccd_device_output_pool.cuh) is a static of the device library.
         // sccd::device::release_cached_memory() drops its blocks (under chipStar
-        // smesh::Context's teardown calls it, with SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN),
-        // and off chipStar so does an exit handler registered at its first
-        // allocation. A block that a buffer handed out still holds is freed when
-        // that buffer goes.
+        // smesh::Context's teardown calls it, with SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN).
+        // A block that a buffer handed out still holds is freed when that buffer
+        // goes, or by the exit-time release its allocation registers
+        // (cached_memory_allocated, sccd_broadphase.cuh), whichever comes first.
 
         /**
          * \brief A zero-filled device buffer of \p n elements on \p slot's block.
@@ -88,9 +80,9 @@ namespace sccd {
             const size_t bytes = (size_t)n * sizeof(T);
 
             DeviceOutputPool& pool = device_output_pool();
-            // The block a new one replaces goes after the lock (under chipStar its destructor
-            // takes it), and so does the registration of the pool's release, which under
-            // chipStar hands release_cached_memory, which takes it too, to smesh.
+            // The block a new one replaces goes after the lock (its destructor takes it), and so
+            // does the registration of the pool's release, which under chipStar hands
+            // release_cached_memory, which takes it too, to smesh.
             std::shared_ptr<DeviceBlock> replaced;
             std::shared_ptr<DeviceBlock> block;
             bool allocated = false;

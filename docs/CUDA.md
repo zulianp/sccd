@@ -70,29 +70,36 @@ There is no architecture list, and the warp is 32 lanes, the default of
 stops; so does a build directory configured for AMD before (wavefront size 64,
 `gfx` architectures in the cache), and the device headers check the warp size.
 
-chipStar faults when device memory is freed after `main` returns: its per-thread
-queue, through which a free synchronises, is destroyed before static destructors
-and `atexit` handlers run. So under chipStar the destructors of SCCD's cached
-device memory (scratch workspaces, the narrow phase's traversal stacks) free
-nothing, and the memory goes back with the process. To free it while the runtime
-is whole, call `sccd::device::release_cached_memory()` (`sccd_broadphase.cuh`),
-for example before `main` returns or before `std::exit`; the next call into SCCD
-allocates again. SCCD's drivers do so. With smesh, an smesh that has
-`smesh::at_context_teardown` calls it when its context is destroyed
-(`SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN` in `sccd_config.hpp`). On CUDA and AMD the
-destructors free at exit as before, and the call is harmless.
-The same holds for the smesh integration's pool of step outputs
-(`SCCD_DEVICE_OUTPUT_POOL`, `sccd_device_output_pool.cuh`): the call drops the
-pool's blocks, and a block that an output buffer still holds is freed when that
-buffer goes.
+SCCD keeps device memory between calls (scratch workspaces, the narrow phase's
+traversal stacks, the smesh integration's pool of step outputs,
+`SCCD_DEVICE_OUTPUT_POOL` in `sccd_device_output_pool.cuh`). It is freed as the
+program ends by an exit-time release that the first allocation arms
+(`sccd::device::cached_memory_allocated`, `sccd_broadphase.cuh`). The release
+also frees the memory of pool blocks that output buffers still hold, so that a
+buffer destroyed later, for example a global, has nothing left to free; one
+destroyed earlier frees its block itself. The caches have no destructors that
+free: a static destructor can run after the runtime's own exit-time teardown,
+where a free fails or faults. The release also covers an exit through
+`std::exit` after an error.
 
-Under chipStar nothing is left to the destructors. The call also frees the
-memory of a pool block that an output buffer still holds (a CCD's overlaps and
-times of impact, or a caller's copy), so such a buffer must not be read after
-it. A cache destroyed while it still holds device memory, because the call never
-ran, prints which cache and how many bytes, and ends the program with
-`EXIT_FAILURE`, instead of leaking them. The smesh integration does not compile
-under chipStar with an smesh that lacks `smesh::at_context_teardown`.
+On CUDA and AMD the release is an exit handler registered with `std::atexit`
+after the first allocation, which runs before the runtime's teardown. Under
+chipStar such a handler runs too late: in SCCD's programs a free in it faults in
+`hipFree`'s device synchronisation (measured on Aurora, though a minimal HIP
+program's does not), so part of the runtime's exit-time teardown is registered
+after SCCD's first allocation. There the release is the destructor of a
+`thread_local` of the main thread, armed by the first allocation on the main
+thread; the main thread's `thread_local` destructors run before every exit
+handler and static destructor. A program whose main thread never calls SCCD
+calls `sccd::device::release_cached_memory()` itself before `main` returns;
+memory still held at exit is reported, one line per cache.
+
+`sccd::device::release_cached_memory()` frees the same memory during a run; the
+next call into SCCD allocates again. A pool block that an output buffer still
+holds (a CCD's overlaps and times of impact, or a caller's copy) keeps its
+contents and is freed when that buffer goes, on every platform. With smesh, an
+smesh that has `smesh::at_context_teardown` calls it under chipStar when its
+context is destroyed (`SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN` in `sccd_config.hpp`).
 
 chipStar knows only the memory it allocated. Device arrays passed to SCCD come
 from `hipMalloc` (or `hipMallocManaged`): chipStar's copies refuse any other

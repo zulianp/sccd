@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -54,6 +55,17 @@ using I = int;
 
 constexpr int kDim = 3;
 
+// Every device array the demo allocates (device_alloc), freed by free_device_arrays.
+std::vector<void*>& device_arrays() {
+    static std::vector<void*> arrays;
+    return arrays;
+}
+
+void free_device_arrays() {
+    for (void* p : device_arrays()) (void)cudaFree(p);
+    device_arrays().clear();
+}
+
 // Fail loudly and immediately: a CUDA error left unchecked shows up later as a
 // wrong answer, which is the one outcome a conservative library must not have.
 #define CHECK(call)                                                                       \
@@ -62,7 +74,7 @@ constexpr int kDim = 3;
         if (err_ != cudaSuccess) {                                                        \
             std::printf("CUDA error %s at %s:%d\n", cudaGetErrorString(err_), __FILE__,    \
                         __LINE__);                                                        \
-            sccd::device::release_cached_memory();                                        \
+            free_device_arrays();                                                         \
             std::exit(1);                                                                 \
         }                                                                                 \
     } while (0)
@@ -115,17 +127,23 @@ Scene make_scene() {
 // --- the only CUDA-specific plumbing in the file ---------------------------
 
 template <typename E>
-E* upload(const std::vector<E>& host) {
+E* device_alloc(const std::size_t n) {
     E* d = nullptr;
-    CHECK(cudaMalloc(&d, sizeof(E) * host.size()));
+    CHECK(cudaMalloc(&d, sizeof(E) * n));
+    device_arrays().push_back(d);
+    return d;
+}
+
+template <typename E>
+E* upload(const std::vector<E>& host) {
+    E* const d = device_alloc<E>(host.size());
     CHECK(cudaMemcpy(d, host.data(), sizeof(E) * host.size(), cudaMemcpyHostToDevice));
     return d;
 }
 
 template <typename E>
 E* device_zeros(const std::size_t n) {
-    E* d = nullptr;
-    CHECK(cudaMalloc(&d, sizeof(E) * n));
+    E* const d = device_alloc<E>(n);
     CHECK(cudaMemset(d, 0, sizeof(E) * n));
     return d;
 }
@@ -135,8 +153,7 @@ E* device_zeros(const std::size_t n) {
 // is the step that is easy to skip, because skipping it still compiles.
 template <typename E>
 E** upload_table(E* const* rows, const int n) {
-    E** d = nullptr;
-    CHECK(cudaMalloc(&d, sizeof(E*) * n));
+    E** const d = device_alloc<E*>((std::size_t)n);
     CHECK(cudaMemcpy(d, rows, sizeof(E*) * n, cudaMemcpyHostToDevice));
     return d;
 }
@@ -151,7 +168,7 @@ struct DeviceAABBs {
     void allocate(const std::ptrdiff_t n) {
         for (int d = 0; d < 2 * kDim; ++d) rows[d] = device_zeros<T>((std::size_t)n);
         table = upload_table(rows, 2 * kDim);
-        CHECK(cudaMalloc(&idx, sizeof(I) * (std::size_t)n));
+        idx = device_alloc<I>((std::size_t)n);
         sccd::device::enumerate<I>(0, n, idx);
     }
 };
@@ -165,16 +182,16 @@ std::ptrdiff_t read_total(const std::ptrdiff_t* d_offsets, const std::ptrdiff_t 
 }  // namespace
 
 int main() {
-    // The pipeline's cached device memory is freed before main returns, as chipStar needs
-    // (sccd_broadphase.cuh); the failure paths release it before std::exit.
-    struct ReleaseCachedMemory {
-        ~ReleaseCachedMemory() { sccd::device::release_cached_memory(); }
-    } release_cached_memory_at_return;
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
         std::printf("no CUDA device available; nothing to demonstrate\n");
         return 0;
     }
+
+    // The demo's device arrays are freed when main returns, on every path.
+    struct FreeDeviceArrays {
+        ~FreeDeviceArrays() { free_device_arrays(); }
+    } free_at_return;
 
     const Scene s = make_scene();
 
@@ -251,8 +268,8 @@ int main() {
     I* d_vf_face = nullptr;
     I* d_vf_vertex = nullptr;
     if (n_vf > 0) {
-        CHECK(cudaMalloc(&d_vf_face, sizeof(I) * (std::size_t)n_vf));
-        CHECK(cudaMalloc(&d_vf_vertex, sizeof(I) * (std::size_t)n_vf));
+        d_vf_face = device_alloc<I>((std::size_t)n_vf);
+        d_vf_vertex = device_alloc<I>((std::size_t)n_vf);
         sccd::device::collect_overlaps<3, 1, T, I>(sort_axis, n_faces, faabb.table, faabb.idx, 1,
                                                    d_faces, n_nodes, vaabb.table, vaabb.idx, 0,
                                                    (I**)nullptr, d_f_offsets, d_cummax, d_vf_face,
@@ -269,8 +286,8 @@ int main() {
     I* d_ee_a = nullptr;
     I* d_ee_b = nullptr;
     if (n_ee > 0) {
-        CHECK(cudaMalloc(&d_ee_a, sizeof(I) * (std::size_t)n_ee));
-        CHECK(cudaMalloc(&d_ee_b, sizeof(I) * (std::size_t)n_ee));
+        d_ee_a = device_alloc<I>((std::size_t)n_ee);
+        d_ee_b = device_alloc<I>((std::size_t)n_ee);
         sccd::device::collect_self_overlaps<2, T, I>(sort_axis, n_edges, eaabb.table, eaabb.idx, 1,
                                                      d_edges, d_e_offsets, d_ee_a, d_ee_b);
     }
@@ -310,10 +327,8 @@ int main() {
     const int max_depth = 69;
     const T tol = 3e-8;
 
-    T* d_vf_toi = nullptr;
-    T* d_ee_toi = nullptr;
-    CHECK(cudaMalloc(&d_vf_toi, sizeof(T)));
-    CHECK(cudaMalloc(&d_ee_toi, sizeof(T)));
+    T* const d_vf_toi = device_alloc<T>(1);
+    T* const d_ee_toi = device_alloc<T>(1);
     CHECK(cudaMemcpy(d_vf_toi, &max_toi, sizeof(T), cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(d_ee_toi, &max_toi, sizeof(T), cudaMemcpyHostToDevice));
 
