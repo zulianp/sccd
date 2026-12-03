@@ -52,6 +52,14 @@
 #include "sccd_device_output_pool.cuh"
 #endif
 
+#if defined(SCCD_ENABLE_CUDA) && defined(__HIP_PLATFORM_SPIRV__) && !defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
+// Under chipStar the CCD's cached device memory (workspaces, traversal stacks, the output pool) can
+// only be freed before main returns, and with smesh the defined point is smesh::Context's teardown.
+// Without it nothing would free that memory in a program that does not call
+// sccd::device::release_cached_memory() itself.
+#error "chipStar (SPIR-V) needs an smesh with smesh::at_context_teardown (SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN, sccd_config.hpp) for the smesh integration"
+#endif
+
 #if defined(SCCD_ENABLE_CUDA) && SCCD_DEVICE_OUTPUT_POOL
 #include <memory>
 #include <mutex>
@@ -80,7 +88,12 @@ namespace sccd {
             const size_t bytes = (size_t)n * sizeof(T);
 
             DeviceOutputPool& pool = device_output_pool();
+            // The block a new one replaces goes after the lock (under chipStar its destructor
+            // takes it), and so does the registration of the pool's release, which under
+            // chipStar hands release_cached_memory, which takes it too, to smesh.
+            std::shared_ptr<DeviceBlock> replaced;
             std::shared_ptr<DeviceBlock> block;
+            bool allocated = false;
             {
                 std::lock_guard<std::mutex> lock(pool.mutex);
                 std::shared_ptr<DeviceBlock>& s = pool.slots[slot];
@@ -95,11 +108,14 @@ namespace sccd {
                         return smesh::create_buffer<T>(n, smesh::EXECUTION_SPACE_DEVICE);
                     }
                     fresh->bytes = want;
+                    pool.track(*fresh);
+                    replaced = std::move(s);
                     s = fresh;
-                    device_output_pool_allocated();
+                    allocated = true;
                 }
                 block = s;
             }
+            if (allocated) device_output_pool_allocated();
 
             // Same stream as every kernel that writes or reads these buffers, so
             // the fill is ordered after the last use of the block's old contents.
@@ -1876,7 +1892,8 @@ namespace sccd {
                                              vf_tois_->data(),
                                              max_depth,
                                              tol,
-                                             toi_output);
+                                             toi_output,
+                                             sccd::ToiMemory::Device);  // device_output_: cudaMalloc
 
             if (toi_output == sccd::ToiOutput::Earliest && v_overlap_->size() != 0) {
                 auto temp = smesh::to_host(vf_tois_);
@@ -1917,7 +1934,8 @@ namespace sccd {
                                           ee_tois_->data(),
                                           max_depth,
                                           tol,
-                                          toi_output);
+                                          toi_output,
+                                          sccd::ToiMemory::Device);  // device_output_: cudaMalloc
 
             if (toi_output == sccd::ToiOutput::Earliest) {
                 auto host_toi = smesh::to_host(ee_tois_);

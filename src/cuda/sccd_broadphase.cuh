@@ -95,7 +95,19 @@ namespace sccd {
         /// outputs (SCCD_DEVICE_OUTPUT_POOL in sccd_smesh_ccd.hpp, its storage in
         /// sccd_device_output_pool.cuh), which follows the same rules: a block no output buffer
         /// holds is freed now, and one a buffer still holds is freed when that buffer goes.
+        /// Under chipStar, a buffer the smesh integration's pool handed out (a CCD's overlaps and
+        /// times of impact, or a caller's copy of one) has its memory freed by this call too, so
+        /// that nothing is left to free after main returns: it must not be read afterwards. A cache
+        /// destroyed still holding memory, because this was not called, stops the program with a
+        /// message (unreleased_at_exit) rather than leak it.
         void release_cached_memory();
+
+#if defined(__HIP_PLATFORM_SPIRV__)
+        /// Under chipStar: what a cache's destructor calls when it still holds device memory. Prints
+        /// the cache, its bytes and the remedy (release_cached_memory) and ends the program with
+        /// EXIT_FAILURE, so a missing release is a failure and not a silent leak.
+        [[noreturn]] void unreleased_at_exit(const char* cache, size_t bytes);
+#endif
     }  // namespace device
 }  // namespace sccd
 

@@ -974,6 +974,20 @@ namespace sccd {
             detail::device_output_pool().release();
         }
 
+#if defined(__HIP_PLATFORM_SPIRV__)
+        void unreleased_at_exit(const char* const cache, const size_t bytes) {
+            fprintf(stderr,
+                    "sccd: %s is destroyed holding %zu bytes of device memory. Under chipStar a cache "
+                    "cannot free it there (after main returns a free faults), so it would leak: call "
+                    "sccd::device::release_cached_memory() before main returns (smesh::Context's "
+                    "destructor does it with smesh::at_context_teardown).\n",
+                    cache,
+                    bytes);
+            fflush(nullptr);
+            std::_Exit(EXIT_FAILURE);
+        }
+#endif
+
     }  // namespace device
 
     namespace detail {
