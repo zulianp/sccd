@@ -33,11 +33,19 @@ static_assert(SCCD_WARP_SIZE == 32,
               "SCCD_HIP_WAVEFRONT_SIZE must be 32 on SPIR-V (chipStar): configure with -DCMAKE_HIP_PLATFORM=spirv");
 // ROCm 7's clang no longer predefines __AMDGCN_WAVEFRONT_SIZE, so on AMD the check
 // runs where the compiler still states the width and is skipped where it does not.
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+// Either spelling is taken (__AMDGCN_WAVEFRONT_SIZE__ may outlive the other); clang 19 (ROCm 6.4)
+// deprecates both and warns on any use, defined() included, hence the push before the test.
+// Where neither is defined, device_properties() checks the device's wavefront size at run time.
+#elif defined(__HIP_DEVICE_COMPILE__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-pragma"
+#if defined(__AMDGCN_WAVEFRONT_SIZE__)
+static_assert(__AMDGCN_WAVEFRONT_SIZE__ == SCCD_WARP_SIZE,
+              "SCCD_HIP_WAVEFRONT_SIZE does not match the target's wavefront size");
+#elif defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == SCCD_WARP_SIZE,
               "SCCD_HIP_WAVEFRONT_SIZE does not match the target's wavefront size");
+#endif
 #pragma clang diagnostic pop
 #endif
 #else
@@ -47,6 +55,26 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == SCCD_WARP_SIZE,
 
 namespace sccd {
     namespace device {
+
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+        /**
+         * \brief Stops the program when the device's wavefronts are not SCCD_WARP_SIZE wide.
+         *
+         * The run-time form of the static_assert above, for a compiler that no longer
+         * states the width (ROCm 7). Called once per device, where its properties are
+         * first read, so it costs no call after the first.
+         */
+        inline void check_warp_size(const cudaDeviceProp& prop, const int dev) {
+            if (prop.warpSize != SCCD_WARP_SIZE) {
+                fprintf(stderr,
+                        "sccd: device %d runs %d-lane wavefronts, but SCCD was built for %d "
+                        "(SCCD_HIP_WAVEFRONT_SIZE): configure with -DSCCD_HIP_WAVEFRONT_SIZE=%d\n",
+                        dev, prop.warpSize, SCCD_WARP_SIZE, prop.warpSize);
+                fflush(stderr);
+                exit(1);
+            }
+        }
+#endif
 
         /**
          * \brief The current device's properties, queried once per device and cached.
@@ -68,9 +96,17 @@ namespace sccd {
                 // More devices than the cache holds: answer correctly, uncached.
                 thread_local cudaDeviceProp uncached{};
                 cudaGetDeviceProperties(&uncached, dev);
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+                check_warp_size(uncached, dev);
+#endif
                 return uncached;
             }
-            std::call_once(once[dev], [dev] { cudaGetDeviceProperties(&props[dev], dev); });
+            std::call_once(once[dev], [dev] {
+                cudaGetDeviceProperties(&props[dev], dev);
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+                check_warp_size(props[dev], dev);
+#endif
+            });
             return props[dev];
         }
 

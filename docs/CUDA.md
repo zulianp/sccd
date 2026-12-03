@@ -86,6 +86,14 @@ The same holds for the smesh integration's pool of step outputs
 pool's blocks, and a block that an output buffer still holds is freed when that
 buffer goes.
 
+Under chipStar nothing is left to the destructors. The call also frees the
+memory of a pool block that an output buffer still holds (a CCD's overlaps and
+times of impact, or a caller's copy), so such a buffer must not be read after
+it. A cache destroyed while it still holds device memory, because the call never
+ran, prints which cache and how many bytes, and ends the program with
+`EXIT_FAILURE`, instead of leaking them. The smesh integration does not compile
+under chipStar with an smesh that lacks `smesh::at_context_teardown`.
+
 chipStar knows only the memory it allocated. Device arrays passed to SCCD come
 from `hipMalloc` (or `hipMallocManaged`): chipStar's copies refuse any other
 pointer as device memory. A table of row pointers (a `T**` argument) may live in

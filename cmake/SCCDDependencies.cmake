@@ -183,8 +183,12 @@ if(SCCD_ENABLE_SMESH)
     if(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
       message(STATUS "SCCD: smesh::Context releases SCCD's cached device memory at teardown")
     else()
-      message(STATUS "SCCD: this smesh has no smesh::at_context_teardown: a program calls "
-                     "sccd::device::release_cached_memory() before main returns")
+      # The smesh integration then has no defined point to free SCCD's cached device memory in a
+      # program that does not release it itself; sccd_smesh_ccd.hpp refuses to compile, and this
+      # says so before the build.
+      message(FATAL_ERROR "SCCD: this smesh has no smesh::at_context_teardown (smesh_context.hpp), which "
+                          "the smesh integration needs under chipStar to free SCCD's cached device memory "
+                          "before main returns: use an smesh that has it")
     endif()
   endif()
 endif()

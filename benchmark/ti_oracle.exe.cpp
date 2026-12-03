@@ -185,9 +185,15 @@ namespace {
             }
         }
 
+        // Under chipStar memory still held here means no release ran: the program stops with a
+        // message naming the slots (sccd::device::unreleased_at_exit) instead of leaking them.
         ~DeviceSlots() {
 #if !defined(__HIP_PLATFORM_SPIRV__)
             release();
+#else
+            std::size_t held = 0;
+            for (const Slot& s : slots) held += s.ptr ? s.bytes : 0;
+            if (held) sccd::device::unreleased_at_exit("ti_oracle's pooled device buffers", held);
 #endif
         }
     };
@@ -323,7 +329,8 @@ namespace {
                                                               dev.d_toi,
                                                               max_depth,
                                                               T(tol),
-                                                              sccd::ToiOutput::PerPair);
+                                                              sccd::ToiOutput::PerPair,
+                                                              sccd::ToiMemory::Device);
         } else {
             sccd::device::narrow_phase_ee<T, idx_t>(qs.n_queries,
                                                            dev.d_q0,
@@ -336,7 +343,8 @@ namespace {
                                                            dev.d_toi,
                                                            max_depth,
                                                            T(tol),
-                                                           sccd::ToiOutput::PerPair);
+                                                           sccd::ToiOutput::PerPair,
+                                                           sccd::ToiMemory::Device);
         }
         ORACLE_CUDA_CHECK(cudaDeviceSynchronize());
         dev.download(toi_out);
@@ -397,11 +405,11 @@ namespace {
             if (is_vf) {
                 sccd::device::narrow_phase_vf<T, idx_t>(qs.n_queries, dev.d_q0, dev.d_q1, dev.d_p0, dev.d_p1, 1,
                                                            dev.d_prim, T(1), dev.d_toi, max_depth, T(tol),
-                                                           toi_output);
+                                                           toi_output, sccd::ToiMemory::Device);
             } else {
                 sccd::device::narrow_phase_ee<T, idx_t>(qs.n_queries, dev.d_q0, dev.d_q1, dev.d_p0, dev.d_p1, 1,
                                                         dev.d_prim, T(1), dev.d_toi, max_depth, T(tol),
-                                                        toi_output);
+                                                        toi_output, sccd::ToiMemory::Device);
             }
         };
 

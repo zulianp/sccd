@@ -14,6 +14,9 @@ namespace sccd {
         // toi is caller-owned device memory.
         // toi_output: 1 -> per-candidate toi array (toi has length noverlaps);
         //             0 -> shared scalar toi (toi has length 1).
+        // toi_memory: what toi is (sccd_narrowphase_mode.hpp). ToiMemory::Device for
+        // hipMalloc/cudaMalloc output spares AMD a runtime query per call. The result
+        // is in toi when the call returns, whatever the memory.
         template <typename T, typename I>
         int narrow_phase_ee(const size_t noverlaps,
                             const I* const SCCD_RESTRICT e0overlap,
@@ -28,7 +31,8 @@ namespace sccd {
                             T* const SCCD_RESTRICT toi,
                             const int max_depth,
                             const T tol,
-                            const ToiOutput toi_output = ToiOutput::Earliest);
+                            const ToiOutput toi_output = ToiOutput::Earliest,
+                            const ToiMemory toi_memory = ToiMemory::Any);
 
 
         template <typename T, typename I>
@@ -44,7 +48,8 @@ namespace sccd {
                             T* const SCCD_RESTRICT toi,
                             const int max_depth,
                             const T tol,
-                            const ToiOutput toi_output = ToiOutput::Earliest);
+                            const ToiOutput toi_output = ToiOutput::Earliest,
+                            const ToiMemory toi_memory = ToiMemory::Any);
 
 
         template <typename T>

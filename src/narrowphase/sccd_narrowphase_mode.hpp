@@ -59,6 +59,25 @@ namespace sccd {
         PerPair = 1
     };
 
+    /**
+     * \brief What the caller of a device narrow phase guarantees about the
+     *        memory behind `toi`.
+     *
+     * On AMD the earliest time of impact is lowered with the hardware double
+     * min, which only coarse-grained device memory is guaranteed to honour, so
+     * for any other output the search runs on an internal buffer and copies the
+     * result out. Telling the kinds apart takes a runtime query, a host call on
+     * every narrow phase; a caller that knows its output spares it.
+     */
+    enum class ToiMemory : int {
+        /// Any memory the device can write: device, fine-grained, pinned host
+        /// or managed. On AMD each call asks the runtime which it is.
+        Any = 0,
+        /// Coarse-grained device memory, from cudaMalloc/hipMalloc or
+        /// hipMallocAsync. No query; on any other memory the result is undefined.
+        Device = 1
+    };
+
     enum class NarrowPhaseMode : int {
         /// Scalar search with the looser acceptance test: it compares codomain
         /// widths against domain tolerances, so it accepts sooner and reports a

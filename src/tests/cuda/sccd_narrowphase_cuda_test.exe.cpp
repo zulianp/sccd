@@ -93,6 +93,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <cstring>
 #include <vector>
 
 using scalar_t = double;
@@ -472,6 +473,12 @@ namespace {
     // output is filled with would survive as a miss.
     enum class ToiMem { Device, FineGrained, PinnedHost, Managed };
 
+    // The memory the call is told toi is: ToiMemory::Device skips the runtime's
+    // answer, so the plain device output is run both ways.
+    sccd::ToiMemory stated_memory(const ToiMem m, const bool stated) {
+        return (m == ToiMem::Device && stated) ? sccd::ToiMemory::Device : sccd::ToiMemory::Any;
+    }
+
     const char* toi_mem_name(const ToiMem m) {
         switch (m) {
             case ToiMem::FineGrained: return "fine-grained";
@@ -539,6 +546,15 @@ namespace {
         }
 
         void read_toi(std::vector<scalar_t>& toi) const {
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+            // Host memory is read as the host reads it, without a runtime call that
+            // would wait for the device: the narrow phase must have put the result
+            // there before it returned (it stages these outputs and copies them out).
+            if (toi_mem == ToiMem::PinnedHost || toi_mem == ToiMem::Managed) {
+                std::memcpy(toi.data(), d_toi, sizeof(scalar_t) * toi.size());
+                return;
+            }
+#endif
 #if defined(SCCD_ENABLE_HIP)
             SCCD_CUDA_CHECK(hipMemcpy(toi.data(), d_toi, sizeof(scalar_t) * toi.size(), hipMemcpyDefault));
 #else
@@ -661,7 +677,8 @@ namespace {
     std::vector<scalar_t> device_run(const Scene& s,
                                      const Kind kind,
                                      const scalar_t tol,
-                                     const ToiMem mem = ToiMem::Device) {
+                                     const ToiMem mem = ToiMem::Device,
+                                     const bool stated = false) {
         DeviceScene d;
         d.upload(s, mem);
         switch (kind) {
@@ -676,7 +693,8 @@ namespace {
                                                                   kMaxToi,
                                                                   d.d_toi,
                                                                   kMaxDepth,
-                                                                  tol, sccd::ToiOutput::PerPair);
+                                                                  tol, sccd::ToiOutput::PerPair,
+                                                                  stated_memory(mem, stated));
                 break;
             case Kind::EE:
                 sccd::device::narrow_phase_ee<scalar_t, idx_t>(s.nq(),
@@ -690,7 +708,8 @@ namespace {
                                                                d.d_toi,
                                                                kMaxDepth,
                                                                tol,
-                                                               sccd::ToiOutput::PerPair);
+                                                               sccd::ToiOutput::PerPair,
+                                                               stated_memory(mem, stated));
                 break;
             case Kind::VQ:
                 sccd::device::narrow_phase_vq<scalar_t, idx_t>(s.nq(),
@@ -706,7 +725,9 @@ namespace {
                                                                tol, sccd::ToiOutput::PerPair);
                 break;
         }
-        SCCD_CUDA_CHECK(cudaDeviceSynchronize());
+        // No device synchronisation: the result is in toi when the call returns,
+        // and read_toi reads host memory directly.
+        SCCD_CUDA_CHECK(cudaGetLastError());
         std::vector<scalar_t> toi(s.nq());
         d.read_toi(toi);
         d.free_all();
@@ -810,6 +831,11 @@ int main() {
             bad += report(mlabel, ee, check(ee, device_run(ee, Kind::EE, tol, mem)));
         }
 #endif
+        // Plain device output stated as such (ToiMemory::Device), as the smesh CCD passes it.
+        bad += report("device vertex-face  toi device stated", vf,
+                      check(vf, device_run(vf, Kind::VF, tol, ToiMem::Device, true)));
+        bad += report("device edge-edge    toi device stated", ee,
+                      check(ee, device_run(ee, Kind::EE, tol, ToiMem::Device, true)));
 
         // Quads have one root-finder variant on each side and never consult the
         // mode enum, so running them per mode would measure the same code twice.

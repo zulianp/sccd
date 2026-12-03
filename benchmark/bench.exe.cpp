@@ -1025,7 +1025,8 @@ namespace {
                                                  toi->data(),
                                                  narrowphase_max_depth,
                                                  narrowphase_tol,
-                                                 sccd::ToiOutput::PerPair);
+                                                 sccd::ToiOutput::PerPair,
+                                                 sccd::ToiMemory::Device);
                 finish_device_work();
                 const auto stop = std::chrono::steady_clock::now();
                 query_narrow_ms = std::chrono::duration<double, std::milli>(stop - start).count();
@@ -1043,7 +1044,8 @@ namespace {
                                               scalar_t(1),
                                               toi->data(),
                                               narrowphase_max_depth,
-                                              narrowphase_tol, sccd::ToiOutput::PerPair);
+                                              narrowphase_tol, sccd::ToiOutput::PerPair,
+                                              sccd::ToiMemory::Device);
                 finish_device_work();
                 const auto stop = std::chrono::steady_clock::now();
                 query_narrow_ms = std::chrono::duration<double, std::milli>(stop - start).count();

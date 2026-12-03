@@ -449,11 +449,13 @@ int main(int argc, char** argv) {
                     if (is_vf) {
                         sccd::device::narrow_phase_vf<scalar_t, idx_t>(
                             queries.size(), df.d_a, df.d_b, df.d_p0, df.d_p1, 1, df.d_elem,
-                            /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::Earliest);
+                            /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::Earliest,
+                            sccd::ToiMemory::Device);
                     } else {
                         sccd::device::narrow_phase_ee<scalar_t, idx_t>(
                             queries.size(), df.d_a, df.d_b, df.d_p0, df.d_p1, 1, df.d_elem,
-                            /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::Earliest);
+                            /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::Earliest,
+                            sccd::ToiMemory::Device);
                     }
                     NPT_CUDA(cudaEventRecord(t1));
                     NPT_CUDA(cudaEventSynchronize(t1));
@@ -492,11 +494,13 @@ int main(int argc, char** argv) {
                 if (is_vf) {
                     sccd::device::narrow_phase_vf<scalar_t, idx_t>(
                         1, df.d_a + q, df.d_b + q, df.d_p0, df.d_p1, 1, df.d_elem,
-                        /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::PerPair);
+                        /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::PerPair,
+                        sccd::ToiMemory::Device);
                 } else {
                     sccd::device::narrow_phase_ee<scalar_t, idx_t>(
                         1, df.d_a + q, df.d_b + q, df.d_p0, df.d_p1, 1, df.d_elem,
-                        /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::PerPair);
+                        /*max_toi=*/1.0, df.d_toi, max_depth, tol, sccd::ToiOutput::PerPair,
+                        sccd::ToiMemory::Device);
                 }
                 scalar_t dt = 1.0;
                 NPT_CUDA(cudaMemcpy(&dt, df.d_toi, sizeof(scalar_t), cudaMemcpyDeviceToHost));

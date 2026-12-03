@@ -3,6 +3,9 @@
 // there; one a caller's buffer still holds keeps its contents and is freed when that buffer goes.
 // The pool then serves the next step as before. A block is freed when its DeviceBlock is destroyed,
 // which a weak_ptr to it observes.
+// Under chipStar the release frees the memory of a block a buffer still holds as well, in a slot or
+// replaced there by a newer one, and marks it (ptr null), so that nothing is freed when the buffer
+// goes after main returns; one such buffer is kept in a static past main here.
 
 #include "smesh_buffer.hpp"
 #include "smesh_context.hpp"
@@ -122,9 +125,20 @@ namespace {
         return std::vector<smesh::idx_t>(h->data(), h->data() + h->size());
     }
 
+#if defined(__HIP_PLATFORM_SPIRV__)
+    // Destroyed after main returns, holding a block whose memory the release has freed.
+    smesh::SharedBuffer<smesh::idx_t> held_past_main;
+#endif
+
     using sccd::detail::DeviceBlock;
     using sccd::detail::kNumDeviceOutputSlots;
     using sccd::detail::kVOverlap;
+
+    // Whether a block still has its memory.
+    bool has_memory(const std::weak_ptr<DeviceBlock>& block) {
+        auto b = block.lock();
+        return b && b->ptr != nullptr;
+    }
 
     // The pool's blocks now, as weak references; returns how many slots hold one.
     int snapshot(std::weak_ptr<DeviceBlock> (&blocks)[kNumDeviceOutputSlots]) {
@@ -181,7 +195,12 @@ namespace {
 
         // The block a caller still holds outlives the release, contents intact, and goes with it.
         SMESH_TEST_ASSERT(!blocks[kVOverlap].expired());
+#if defined(__HIP_PLATFORM_SPIRV__)
+        // Under chipStar its memory is freed by the release all the same.
+        SMESH_TEST_ASSERT(!has_memory(blocks[kVOverlap]));
+#else
         SMESH_TEST_ASSERT(host_values(kept) == kept_before);
+#endif
         kept.reset();
         SMESH_TEST_ASSERT(blocks[kVOverlap].expired());
 
@@ -195,6 +214,55 @@ namespace {
         }
         sccd::device::release_cached_memory();
         for (int s = 0; s < kNumDeviceOutputSlots; ++s) SMESH_TEST_ASSERT(blocks[s].expired());
+        return SMESH_TEST_SUCCESS;
+    }
+
+    // A buffer kept across a step: the step replaces its block in the slot with a new one, so the
+    // pool's slots no longer reach the old block. The release must still free it under chipStar.
+    int test_release_reaches_replaced_blocks() {
+        const Sheets sheets = make_sheets();
+
+        std::weak_ptr<DeviceBlock> first[kNumDeviceOutputSlots], second[kNumDeviceOutputSlots];
+        smesh::SharedBuffer<smesh::idx_t> kept;
+        std::vector<smesh::idx_t> kept_before;
+        {
+            Step step = run_step(sheets);
+            SMESH_TEST_EQ(step.err, SCCD_SUCCESS);
+            SMESH_TEST_EQ(snapshot(first), (int)kNumDeviceOutputSlots);
+            kept = step.v_overlap;
+            kept_before = host_values(kept);
+        }
+        {
+            Step step = run_step(sheets);
+            SMESH_TEST_EQ(step.err, SCCD_SUCCESS);
+            SMESH_TEST_EQ(snapshot(second), (int)kNumDeviceOutputSlots);
+        }
+        // The kept block was replaced in its slot and is held by `kept` alone.
+        SMESH_TEST_ASSERT(has_memory(first[kVOverlap]));
+        SMESH_TEST_ASSERT(first[kVOverlap].lock() != second[kVOverlap].lock());
+
+        sccd::device::release_cached_memory();
+        for (int s = 0; s < kNumDeviceOutputSlots; ++s) SMESH_TEST_ASSERT(second[s].expired());
+        SMESH_TEST_ASSERT(!first[kVOverlap].expired());
+#if defined(__HIP_PLATFORM_SPIRV__)
+        SMESH_TEST_ASSERT(!has_memory(first[kVOverlap]));
+        std::printf("release_cached_memory: freed the replaced block a buffer still held\n");
+#else
+        SMESH_TEST_ASSERT(host_values(kept) == kept_before);
+        std::printf("release_cached_memory: the replaced block a buffer still holds kept its contents\n");
+#endif
+        kept.reset();
+        SMESH_TEST_ASSERT(first[kVOverlap].expired());
+
+#if defined(__HIP_PLATFORM_SPIRV__)
+        // A buffer that dies after main returns, released before: its destructor must not free.
+        {
+            Step step = run_step(sheets);
+            SMESH_TEST_EQ(step.err, SCCD_SUCCESS);
+            held_past_main = step.v_overlap;
+        }
+        sccd::device::release_cached_memory();
+#endif
         return SMESH_TEST_SUCCESS;
     }
 #endif
@@ -216,6 +284,7 @@ int main(int argc, char** argv) {
     } else {
 #if defined(SCCD_ENABLE_CUDA) && SCCD_DEVICE_OUTPUT_POOL
         SMESH_RUN_TEST(test_release_frees_the_pool);
+        SMESH_RUN_TEST(test_release_reaches_replaced_blocks);
 #else
         std::printf("SCCD_DEVICE_OUTPUT_POOL is 0: no pool to release\n");
 #endif

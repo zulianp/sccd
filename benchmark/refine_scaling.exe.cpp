@@ -358,7 +358,10 @@ int main(int argc, char** argv) {
             return s != nullptr && s[0] != '\0' && s[0] != '0';
         }();
         if (prep_warmup && level != first_level) {
-            ccd->broad_phase_prep(points0, points1);
+            if (ccd->broad_phase_prep(points0, points1) != SCCD_SUCCESS) {
+                fprintf(stderr, "error: level %d: broad_phase_prep (warm-up) failed\n", level);
+                return 1;
+            }
         }
 
         // Broken out rather than timed as one call: the prep (the swept boxes
@@ -368,17 +371,17 @@ int main(int argc, char** argv) {
         // growing.
         finish_device_work(space);
         const double t_prep0 = now_ms();
-        ccd->broad_phase_prep(points0, points1);
+        const int prep_err = ccd->broad_phase_prep(points0, points1);
         finish_device_work(space);
         const double prep_ms = now_ms() - t_prep0;
 
         const double t_fv0 = now_ms();
-        ccd->broad_phase_fv_step(v_overlap, f_overlap);
+        const int fv_err = ccd->broad_phase_fv_step(v_overlap, f_overlap);
         finish_device_work(space);
         const double fv_ms = now_ms() - t_fv0;
 
         const double t_ee0 = now_ms();
-        ccd->broad_phase_ee_step(e0_overlap, e1_overlap);
+        const int ee_err = ccd->broad_phase_ee_step(e0_overlap, e1_overlap);
         finish_device_work(space);
         const double ee_ms = now_ms() - t_ee0;
 
@@ -391,9 +394,18 @@ int main(int argc, char** argv) {
         scalar_t toi = 1;
         smesh::SharedBuffer<scalar_t> vf_tois, ee_tois;
         const double t_narrow0 = now_ms();
-        ccd->narrow_phase(toi, vf_tois, ee_tois, SCCD_MAX_DEPTH, SCCD_TOL);
+        const int narrow_err = ccd->narrow_phase(toi, vf_tois, ee_tois, SCCD_MAX_DEPTH, SCCD_TOL);
         finish_device_work(space);
         const double narrow_ms = now_ms() - t_narrow0;
+
+        // Checked after the timed spans, so the timings are unchanged.
+        if (prep_err != SCCD_SUCCESS || fv_err != SCCD_SUCCESS || ee_err != SCCD_SUCCESS ||
+            narrow_err != SCCD_SUCCESS) {
+            fprintf(stderr,
+                    "error: level %d: prep %d, vertex-face %d, edge-edge %d, narrow phase %d (0 is success)\n",
+                    level, prep_err, fv_err, ee_err, narrow_err);
+            return 1;
+        }
 
         const ptrdiff_t n_vf = f_overlap ? f_overlap->size() : 0;
         const ptrdiff_t n_ee = e0_overlap ? e0_overlap->size() : 0;

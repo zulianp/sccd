@@ -12,6 +12,10 @@
 namespace sccd {
     namespace device {
 
+#if defined(__HIP_PLATFORM_SPIRV__)
+        [[noreturn]] void unreleased_at_exit(const char* cache, size_t bytes);  // sccd_broadphase.cuh
+#endif
+
         /**
          * \brief A grow-only device scratch buffer that outlives a single call.
          *
@@ -35,9 +39,13 @@ namespace sccd {
             // after chipStar's per-thread queue, through which its free synchronises, so a free
             // there faults. The memory goes back with the process; release() and
             // release_cached_memory() (sccd_broadphase.cuh) still free it while the runtime is whole.
+            // Holding memory then means nothing released it: the program stops with a message
+            // naming the cache (unreleased_at_exit) instead of leaking it.
             ~DeviceWorkspace() {
 #if !defined(__HIP_PLATFORM_SPIRV__)
                 release();
+#else
+                if (data_) unreleased_at_exit("a device scratch workspace", capacity_);
 #endif
             }
 
@@ -53,6 +61,11 @@ namespace sccd {
                 }
 
                 if (bytes > capacity_) {
+#if defined(SCCD_ENABLE_HIP) && defined(__HIP_PLATFORM_AMD__)
+                    // Checks the wavefront size once per device (device_properties), on the
+                    // allocation path every device entry point reaches first.
+                    (void)device_properties();
+#endif
                     release();
                     // Round up so a slowly growing workload does not reallocate
                     // on every single step.

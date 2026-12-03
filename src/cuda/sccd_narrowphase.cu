@@ -2471,8 +2471,16 @@ namespace sccd {
                 (void)hipGetLastError();  // an unknown pointer is an answer, not an error
                 return false;
             }
-            return attr.type == hipMemoryTypeDevice && !attr.isManaged &&
-                   (attr.allocationFlags & (hipDeviceMallocFinegrained | hipDeviceMallocUncached)) == 0;
+            // ROCm 5 names the field memoryType; type exists alone only from ROCm 6.0.
+#if HIP_VERSION_MAJOR >= 6
+            const hipMemoryType type = attr.type;
+#else
+            const hipMemoryType type = attr.memoryType;
+#endif
+            // allocationFlags holds the flags hipExtMallocWithFlags was given, 0 for hipMalloc and
+            // hipMallocAsync: any flag (fine-grained, uncached, contiguous, which is uncached too, or
+            // signal memory) answers no.
+            return type == hipMemoryTypeDevice && !attr.isManaged && attr.allocationFlags == 0;
         }
 #endif
 
@@ -2490,7 +2498,8 @@ namespace sccd {
                                  T* const SCCD_RESTRICT d_toi_out,
                                  const int max_depth,
                                  const T tol,
-                                 const ToiOutput toi_output) {
+                                 const ToiOutput toi_output,
+                                 const ToiMemory toi_memory) {
             SCCD_CUDA_LAST_ERROR();
 
             // 0, not max_toi. This is an int-returning function and the return
@@ -2513,10 +2522,13 @@ namespace sccd {
             // result is copied out at the end. The search initialises it below,
             // so nothing has to be copied in.
 #if SCCD_NP_TOI_HW_MIN
-            const bool toi_staged = std::is_same<T, double>::value && !toi_supports_hw_min(d_toi_out);
+            // A caller that states coarse-grained device memory (ToiMemory::Device) skips the query.
+            const bool toi_staged = std::is_same<T, double>::value && toi_memory != ToiMemory::Device &&
+                                    !toi_supports_hw_min(d_toi_out);
             T* const SCCD_RESTRICT d_toi =
                 toi_staged ? workspace(WorkspaceSlot::NarrowPhaseToi).get_as<T>(toi_n) : d_toi_out;
 #else
+            (void)toi_memory;
             T* const SCCD_RESTRICT d_toi = d_toi_out;
 #endif
 
@@ -3020,6 +3032,11 @@ namespace sccd {
             // HIP-only code, hence the hip* names.
             if (toi_staged) {
                 SCCD_CHECK_CUDA(hipMemcpyAsync(d_toi_out, d_toi, toi_n * sizeof(T), hipMemcpyDefault, 0));
+                // Waited for: the output may be host memory (pinned, managed, an APU's), which the
+                // caller reads without a device call, and without staging the result is complete on
+                // return (the last counter read waits for the last kernel). The kernels are done, so
+                // this waits only for the copy. Only the staged path pays it.
+                SCCD_CHECK_CUDA(hipStreamSynchronize(0));
             }
 #endif
 
@@ -3205,13 +3222,14 @@ namespace sccd {
                             T* const SCCD_RESTRICT toi,
                             const int max_depth,
                             const T tol,
-                            const ToiOutput toi_output) {
+                            const ToiOutput toi_output,
+                            const ToiMemory toi_memory) {
             if (narrow_phase_mode_is_tight(narrow_phase_mode())) {
                 return narrow_phase_generic<false, true, T, I>(
-                    noverlaps, overlap0, overlap1, v0, v1, element_stride, edges, max_toi, toi, max_depth, tol, toi_output);
+                    noverlaps, overlap0, overlap1, v0, v1, element_stride, edges, max_toi, toi, max_depth, tol, toi_output, toi_memory);
             }
             return narrow_phase_generic<false, false, T, I>(
-                noverlaps, overlap0, overlap1, v0, v1, element_stride, edges, max_toi, toi, max_depth, tol, toi_output);
+                noverlaps, overlap0, overlap1, v0, v1, element_stride, edges, max_toi, toi, max_depth, tol, toi_output, toi_memory);
         }
 
         template <typename T, typename I>
@@ -3227,13 +3245,14 @@ namespace sccd {
                             T* const SCCD_RESTRICT toi,
                             const int max_depth,
                             const T tol,
-                            const ToiOutput toi_output) {
+                            const ToiOutput toi_output,
+                            const ToiMemory toi_memory) {
             if (narrow_phase_mode_is_tight(narrow_phase_mode())) {
                 return narrow_phase_generic<true, true, T, I>(
-                    noverlaps, voverlap, first_out, v0, v1, element_stride, faces, max_toi, toi, max_depth, tol, toi_output);
+                    noverlaps, voverlap, first_out, v0, v1, element_stride, faces, max_toi, toi, max_depth, tol, toi_output, toi_memory);
             }
             return narrow_phase_generic<true, false, T, I>(
-                noverlaps, voverlap, first_out, v0, v1, element_stride, faces, max_toi, toi, max_depth, tol, toi_output);
+                noverlaps, voverlap, first_out, v0, v1, element_stride, faces, max_toi, toi, max_depth, tol, toi_output, toi_memory);
         }
 
         template <typename T>
@@ -3274,7 +3293,8 @@ namespace sccd {
                                                      T* const SCCD_RESTRICT toi,            \
                                                      const int max_depth,                   \
                                                      const T tol,                           \
-                                                     const ToiOutput toi_output);
+                                                     const ToiOutput toi_output,            \
+                                                     const ToiMemory toi_memory);
 
 #define SCCD_NP_NARROW_PHASE_VF(T, I)                                                   \
     template int sccd::device::narrow_phase_vf<T, I>(const size_t noverlaps,                \
@@ -3288,7 +3308,8 @@ namespace sccd {
                                                           T* const SCCD_RESTRICT toi,            \
                                                           const int max_depth,                   \
                                                           const T tol,                           \
-                                                          const ToiOutput toi_output);
+                                                          const ToiOutput toi_output,            \
+                                                          const ToiMemory toi_memory);
 
 SCCD_NP_NARROW_PHASE_EE(float, int32_t);
 SCCD_NP_NARROW_PHASE_EE(float, int64_t);
