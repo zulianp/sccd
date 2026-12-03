@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "sccd_cuda_base.cuh"
+#include "sccd_device_free.cuh"
 
 namespace sccd {
     namespace device {
@@ -75,7 +76,7 @@ namespace sccd {
 
             void release() {
                 if (data_) {
-                    cudaFree(data_);
+                    free_device(data_);
                     data_ = nullptr;
                 }
                 capacity_ = 0;
@@ -114,7 +115,7 @@ namespace sccd {
 
             ~PinnedHostScalar() {
                 if (data_) {
-                    cudaFreeHost(data_);
+                    free_pinned_host(data_);
                 }
             }
 

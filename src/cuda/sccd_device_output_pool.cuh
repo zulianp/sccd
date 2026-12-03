@@ -1,10 +1,12 @@
 #ifndef SCCD_DEVICE_OUTPUT_POOL_CUH
 #define SCCD_DEVICE_OUTPUT_POOL_CUH
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
 
+#include "sccd_device_free.cuh"
 #include "sccd_gpu_runtime.h"
 
 // The storage behind the smesh integration's pool of step outputs
@@ -20,14 +22,6 @@ namespace sccd {
 
         struct DeviceOutputPool;
 
-#if defined(__HIP_PLATFORM_SPIRV__)
-        // Frees a block's memory (DeviceBlock's destructor). Under chipStar the free must not run
-        // on a thread whose runtime state is gone, which this checks (sccd_broadphase.cu).
-        void free_device_block(void* ptr);
-#else
-        inline void free_device_block(void* ptr) { (void)cudaFree(ptr); }
-#endif
-
         /**
          * \brief A grow-only device block, shared by the pool slot that made it and
          * the buffers handed out on it. Freed when the last of them lets go.
@@ -39,8 +33,9 @@ namespace sccd {
             // exit-time release (release_at_exit) frees it even when only output buffers hold it,
             // and its destructor, which may run after the runtime's teardown, then frees nothing.
             // Linked and unlinked under the pool's mutex; pool is set when it is linked, before
-            // the block is shared.
-            DeviceOutputPool* pool{nullptr};
+            // the block is shared, and cleared under the mutex when the pool detaches it. Atomic:
+            // the block's destructor reads it before it can take that mutex.
+            std::atomic<DeviceOutputPool*> pool{nullptr};
             DeviceBlock* prev{nullptr};
             DeviceBlock* next{nullptr};
             inline ~DeviceBlock();
@@ -61,7 +56,7 @@ namespace sccd {
              * It joins the list release_at_exit() frees.
              */
             void track(DeviceBlock& block) {
-                block.pool = this;
+                block.pool.store(this, std::memory_order_relaxed);
                 block.next = blocks;
                 if (blocks) blocks->prev = &block;
                 blocks = &block;
@@ -96,7 +91,7 @@ namespace sccd {
                 release();
                 std::lock_guard<std::mutex> lock(mutex);
                 for (DeviceBlock* b = blocks; b; b = b->next) {
-                    if (b->ptr) (void)cudaFree(b->ptr);
+                    if (b->ptr) (void)device::free_device(b->ptr);
                     b->ptr = nullptr;
                 }
             }
@@ -117,24 +112,31 @@ namespace sccd {
             ~DeviceOutputPool() {
                 release();
                 std::lock_guard<std::mutex> lock(mutex);
-                for (DeviceBlock* b = blocks; b; b = b->next) b->pool = nullptr;
+                // Released: a block's destructor that reads null reads its ptr after this.
+                for (DeviceBlock* b = blocks; b; b = b->next) b->pool.store(nullptr, std::memory_order_release);
                 blocks = nullptr;
             }
         };
 
         // Unlinks the block and frees its memory if release_at_exit() has not. Never linked (its
         // allocation failed): nothing to do. Detached at exit (the pool is gone): only the free.
+        // ptr is read under the pool's mutex while the block is linked, as release_at_exit()
+        // writes it there, and after the acquiring read of a null pool once detached.
         inline DeviceBlock::~DeviceBlock() {
-            void* own = ptr;
-            if (pool) {
-                std::lock_guard<std::mutex> lock(pool->mutex);
-                if (prev) prev->next = next;
-                else pool->blocks = next;
-                if (next) next->prev = prev;
+            void* own = nullptr;
+            if (DeviceOutputPool* const p = pool.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(p->mutex);
+                if (pool.load(std::memory_order_relaxed)) {
+                    if (prev) prev->next = next;
+                    else p->blocks = next;
+                    if (next) next->prev = prev;
+                }
+                own = ptr;
+            } else {
                 own = ptr;
             }
             ptr = nullptr;
-            if (own) free_device_block(own);
+            if (own) (void)device::free_device(own);
         }
 
         /**

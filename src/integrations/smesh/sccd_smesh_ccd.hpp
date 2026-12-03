@@ -419,13 +419,13 @@ namespace sccd {
             DeviceArray(const DeviceArray&) = delete;
             DeviceArray& operator=(const DeviceArray&) = delete;
             ~DeviceArray() {
-                if (ptr) cudaFree(ptr);
+                if (ptr) sccd::device::free_device(ptr);
             }
 
             /** \brief At least \p n elements, never shrinking. */
             T* reserve(const ptrdiff_t n) {
                 if (n > count) {
-                    if (ptr) cudaFree(ptr);
+                    if (ptr) sccd::device::free_device(ptr);
                     ptr = nullptr;
                     if (cudaMalloc((void**)&ptr, sizeof(T) * (size_t)(n > 0 ? n : 1)) != cudaSuccess) {
                         SMESH_ERROR("sccd: out of device memory for %ld cell-list entries\n", (long)n);

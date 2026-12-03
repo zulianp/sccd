@@ -20,7 +20,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#include <system_error>
+#include <mutex>
 #include <thread>
 #if defined(SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN)
 #include "smesh_context.hpp"
@@ -992,35 +992,96 @@ namespace sccd {
         // whose runtime state is whole; chipStar's own teardown (a library destructor) runs after
         // them.
 
+        // dlclose of libsccd is not supported under chipStar: the exit handler and the
+        // thread_local guards below are functions of the library, called as the program ends.
+
         // How this thread may free: kWhole, directly; kGone, its runtime state is gone (its
-        // ThreadExitGuard has run); kReleaseThread, the new thread an exit-time free runs on.
-        enum ThreadRuntime : unsigned char { kWhole = 0, kGone, kReleaseThread };
-        // Trivially destructible, so it is readable while the thread's thread_locals are destroyed.
+        // ThreadExitGuard has run). Trivially destructible, so it is readable while the thread's
+        // thread_locals are destroyed.
+        enum ThreadRuntime : unsigned char { kWhole = 0, kGone };
         static thread_local ThreadRuntime thread_runtime = kWhole;
 
         // Set by the exit handler: from then on a thread that is not the release thread frees on
         // a new thread, as it may be the exiting one.
         static std::atomic<bool> exit_started{false};
 
-        static bool free_here() { return thread_runtime == kReleaseThread || (thread_runtime == kWhole && !exit_started.load()); }
+        // Set once the main thread's thread_locals are destroyed (MainThreadTls, or its
+        // ThreadExitGuard), whether or not that thread ever allocated.
+        static std::atomic<bool> main_thread_tls_gone{false};
 
-        // Runs fn here, or on a new thread when this thread may not free (free_here). False if no
-        // thread could be started; then nothing ran.
+        static pid_t this_thread_id() { return (pid_t)syscall(SYS_gettid); }
+        static bool on_main_thread() { return this_thread_id() == getpid(); }
+
+        // The new thread a free runs on (run_where_runtime_is_whole) while it runs, else 0. Known
+        // by its id rather than by a thread_local of its own, so nothing of the thread's own
+        // storage decides it. One at a time (release_thread_mutex).
+        static std::atomic<pid_t> release_thread{0};
+        static std::mutex release_thread_mutex;
+
+        static bool free_here() {
+            const pid_t self = this_thread_id();
+            if (release_thread.load() == self) return true;
+            if (thread_runtime == kGone || exit_started.load()) return false;
+            return !(main_thread_tls_gone.load() && self == getpid());
+        }
+
+        // Runs fn here, or on a new thread when this thread may not free (free_here). If no
+        // thread can be started, fn runs here after all, where a free may fault, and says so.
         template <typename F>
-        static bool run_where_runtime_is_whole(F&& fn) {
+        static void run_where_runtime_is_whole(F&& fn, const char* what) noexcept {
             if (free_here()) {
                 fn();
-                return true;
+                return;
             }
+            std::unique_lock<std::mutex> lock(release_thread_mutex, std::defer_lock);
+            std::thread runner;
             try {
-                std::thread([&fn] {
-                    thread_runtime = kReleaseThread;
+                lock.lock();
+                runner = std::thread([&fn] {
+                    release_thread.store(this_thread_id());
                     fn();
-                }).join();
-                return true;
-            } catch (const std::system_error&) {
-                return false;
+                    release_thread.store(0);
+                });
+            } catch (...) {
+                fprintf(stderr,
+                        "sccd: no thread could be started to %s where chipStar's runtime state is whole; "
+                        "it runs on this thread, where it may fault\n",
+                        what);
+                fn();
+                return;
             }
+            runner.join();
+        }
+
+        // Marks the main thread's thread_locals gone (main_thread_tls_gone) as main returns or
+        // std::exit runs on it, whether or not that thread allocated: armed as the library is
+        // loaded, on the main thread, with no runtime call (a static's initialisation). Being
+        // constructed before chipStar's thread_locals on that thread, it is destroyed after them,
+        // and before every exit handler and static destructor. Loaded on another thread (dlopen
+        // on a worker), only the main thread's ThreadExitGuard, armed by its first allocation,
+        // sets the flag.
+        struct MainThreadTls {
+            ~MainThreadTls() { main_thread_tls_gone.store(true); }
+        };
+        [[maybe_unused]] static const bool main_thread_tls_armed = [] {
+            if (!on_main_thread()) return false;
+            thread_local MainThreadTls tls;
+            (void)tls;
+            return true;
+        }();
+
+        cudaError_t free_device(void* ptr) {
+            if (!ptr) return cudaSuccess;
+            cudaError_t err = cudaSuccess;
+            run_where_runtime_is_whole([&] { err = cudaFree(ptr); }, "free device memory");
+            return err;
+        }
+
+        cudaError_t free_pinned_host(void* ptr) {
+            if (!ptr) return cudaSuccess;
+            cudaError_t err = cudaSuccess;
+            run_where_runtime_is_whole([&] { err = cudaFreeHost(ptr); }, "free pinned host memory");
+            return err;
         }
 #endif
 
@@ -1032,9 +1093,7 @@ namespace sccd {
 
         void release_cached_memory() {
 #if defined(__HIP_PLATFORM_SPIRV__)
-            if (!run_where_runtime_is_whole(&release_cached_memory_here)) {
-                fprintf(stderr, "sccd: release_cached_memory: no thread could be started to free the cached device memory\n");
-            }
+            run_where_runtime_is_whole(&release_cached_memory_here, "free SCCD's cached device memory");
 #else
             release_cached_memory_here();
 #endif
@@ -1049,7 +1108,6 @@ namespace sccd {
         }
 
 #if defined(__HIP_PLATFORM_SPIRV__)
-        static bool on_main_thread() { return syscall(SYS_gettid) == getpid(); }
 
         // Armed on each thread by its first allocation (cached_memory_allocated). Its constructor
         // first uses the thread's per-thread default queue, which creates chipStar's thread_local
@@ -1062,7 +1120,10 @@ namespace sccd {
         struct ThreadExitGuard {
             ThreadExitGuard() { (void)hipStreamSynchronize(hipStreamPerThread); }
             ~ThreadExitGuard() {
-                if (on_main_thread()) release_cached_memory_at_exit();
+                if (on_main_thread()) {
+                    release_cached_memory_at_exit();
+                    main_thread_tls_gone.store(true);
+                }
                 thread_runtime = kGone;
             }
         };
@@ -1096,23 +1157,7 @@ namespace sccd {
             exit_started.store(true);
             size_t held[4];
             if (!cached_bytes(held)) return;
-            if (run_where_runtime_is_whole(&release_cached_memory_at_exit)) return;
-            const struct {
-                const char* cache;
-                size_t bytes;
-            } caches[] = {{"the device scratch workspaces", held[0]},
-                          {"the narrow phase's float traversal stack", held[1]},
-                          {"the narrow phase's double traversal stack", held[2]},
-                          {"the smesh integration's pool of step outputs", held[3]}};
-            for (const auto& c : caches) {
-                if (c.bytes) {
-                    fprintf(stderr,
-                            "sccd: %zu bytes of device memory held by %s were not freed at exit: no "
-                            "thread could be started to free them\n",
-                            c.bytes,
-                            c.cache);
-                }
-            }
+            run_where_runtime_is_whole(&release_cached_memory_at_exit, "free SCCD's cached device memory at exit");
 #else
             release_cached_memory_at_exit();
 #endif
@@ -1147,14 +1192,6 @@ namespace sccd {
         DeviceOutputPool device_output_pool_;
 
         void device_output_pool_allocated() { device::cached_memory_allocated(); }
-
-#if defined(__HIP_PLATFORM_SPIRV__)
-        void free_device_block(void* ptr) {
-            if (!device::run_where_runtime_is_whole([ptr] { (void)cudaFree(ptr); })) {
-                fprintf(stderr, "sccd: %p: no thread could be started to free a pool block\n", ptr);
-            }
-        }
-#endif
     }  // namespace detail
 }  // namespace sccd
 

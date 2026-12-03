@@ -2680,14 +2680,14 @@ namespace sccd {
                     // Keep the stack that already works. The caller sees that the
                     // capacity did not change and runs one last round that accepts
                     // what does not fit, which keeps the result conservative.
-                    cudaFree(n_tlower);
-                    cudaFree(n_tupper);
-                    cudaFree(n_ulower);
-                    cudaFree(n_uupper);
-                    cudaFree(n_vlower);
-                    cudaFree(n_vupper);
-                    cudaFree(n_level);
-                    cudaFree(n_qid);
+                    free_device(n_tlower);
+                    free_device(n_tupper);
+                    free_device(n_ulower);
+                    free_device(n_uupper);
+                    free_device(n_vlower);
+                    free_device(n_vupper);
+                    free_device(n_level);
+                    free_device(n_qid);
                     cudaGetLastError();
                     fprintf(stderr,
                             "sccd: narrow phase could not grow the global stack to %d "
@@ -2698,14 +2698,14 @@ namespace sccd {
                     return;
                 }
 
-                cudaFree(g_tlower);
-                cudaFree(g_tupper);
-                cudaFree(g_ulower);
-                cudaFree(g_uupper);
-                cudaFree(g_vlower);
-                cudaFree(g_vupper);
-                cudaFree(g_level);
-                cudaFree(g_qid);
+                free_device(g_tlower);
+                free_device(g_tupper);
+                free_device(g_ulower);
+                free_device(g_uupper);
+                free_device(g_vlower);
+                free_device(g_vupper);
+                free_device(g_level);
+                free_device(g_qid);
 
                 g_tlower = n_tlower;
                 g_tupper = n_tupper;
@@ -3204,7 +3204,7 @@ namespace sccd {
 
                 const unsigned long long* np = nullptr;
                 SCCD_CHECK_CUDA(cudaMemcpyToSymbol(g_np_perq, &np, sizeof(np)));
-                SCCD_CHECK_CUDA(cudaFree(d_perq));
+                SCCD_CHECK_CUDA(free_device(d_perq));
             }
 #endif
             return 0;

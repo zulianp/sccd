@@ -331,6 +331,7 @@ set(SCCD_PUBLIC_CUDA_HEADERS
   src/cuda/sccd_narrowphase_vq.cuh
   src/cuda/sccd_broadphase.cuh
   src/cuda/sccd_device_output_pool.cuh
+  src/cuda/sccd_device_free.cuh
   src/cuda/sccd_cell2d_broadphase.cuh
   src/cuda/sccd_vaabb.cuh
   src/cuda/sccd_gpu_runtime.h

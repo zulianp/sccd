@@ -91,11 +91,16 @@ per-thread default queue, a `thread_local` of chipStar's; after that thread's
 exiting thread) the free faults. The first allocation on each thread therefore
 creates that queue and then a `thread_local` guard of SCCD's, destroyed before
 chipStar's. The main thread's guard is the exit-time release, which runs before
-every exit handler and static destructor. Another thread's guard only marks that thread's runtime state gone. What is still
-held at exit (only other threads called SCCD, `std::exit` was called on another
-thread, or SCCD allocated after the release) is freed by the exit handler on a
-new thread, whose runtime state is whole; so is any free on a thread whose state
-is gone or after the handler has started.
+every exit handler and static destructor. Another thread's guard only marks that thread's runtime state gone; the main
+thread's state is also marked gone, whether or not it allocated, by a
+`thread_local` armed as the library is loaded. What is still held at exit (only
+other threads called SCCD, `std::exit` was called on another thread, or SCCD
+allocated after the release) is freed by the exit handler on a new thread,
+whose runtime state is whole. Every free SCCD makes (`sccd_device_free.cuh`)
+runs on a new thread too when the calling thread's state is gone or the handler
+has started; if no thread can be started it runs where it is and says so.
+Unloading the library with `dlclose` is not supported under chipStar: the exit
+handler and the `thread_local` guards are functions of the library.
 
 `sccd::device::release_cached_memory()` frees the same memory during a run; the
 next call into SCCD allocates again. A pool block that an output buffer still

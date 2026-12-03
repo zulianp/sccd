@@ -120,13 +120,16 @@ namespace sccd {
         /// SCCD's, which is therefore destroyed before chipStar's. The main thread's guard is the
         /// exit-time release, at the end of main or in std::exit, before every exit handler and
         /// static destructor. Another
-        /// thread's guard only marks that thread's runtime state gone. The same exit handler as on
-        /// CUDA and AMD frees what is still held (the main thread never called SCCD, std::exit
-        /// was called on another thread, or SCCD allocated after the guard's release) on a new
-        /// thread, whose runtime state is whole, and so does any free on a thread whose state is
-        /// gone or after the handler has started (release_cached_memory(), a buffer's last
-        /// destructor). chipStar's own teardown is a library destructor, which runs after every
-        /// exit handler and static destructor.
+        /// thread's guard only marks that thread's runtime state gone; the main thread's state is
+        /// also marked gone, whether or not it allocated, by a thread_local armed as the library
+        /// is loaded. The same exit handler as on CUDA and AMD frees what is still held (the main
+        /// thread never called SCCD, std::exit was called on another thread, or SCCD allocated
+        /// after the guard's release) on a new thread, whose runtime state is whole. Every free
+        /// SCCD makes (free_device, free_pinned_host in sccd_device_free.cuh) runs on a new thread
+        /// too when the calling thread's state is gone or the handler has started; if no thread
+        /// can be started it runs where it is and says so. chipStar's own teardown is a library
+        /// destructor, which runs after every exit handler and static destructor. dlclose of
+        /// libsccd is not supported under chipStar: the handler and guards are its functions.
         void cached_memory_allocated();
     }  // namespace device
 }  // namespace sccd
