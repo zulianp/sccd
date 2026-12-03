@@ -36,10 +36,10 @@ namespace sccd {
             void* ptr{nullptr};
             size_t bytes{0};
             // A block with memory is on its pool's list (DeviceOutputPool::blocks), so that the
-            // exit-time release under chipStar (release_at_exit) frees it even when only output
-            // buffers hold it, and its destructor, which may run after the runtime's teardown, then
-            // frees nothing. Linked and unlinked under the pool's mutex; pool is set when it is
-            // linked, before the block is shared.
+            // exit-time release (release_at_exit) frees it even when only output buffers hold it,
+            // and its destructor, which may run after the runtime's teardown, then frees nothing.
+            // Linked and unlinked under the pool's mutex; pool is set when it is linked, before
+            // the block is shared.
             DeviceOutputPool* pool{nullptr};
             DeviceBlock* prev{nullptr};
             DeviceBlock* next{nullptr};
@@ -83,16 +83,14 @@ namespace sccd {
                 }
             }
 
-#if defined(__HIP_PLATFORM_SPIRV__)
             /**
-             * \brief The exit-time release under chipStar: release(), then frees the memory of
-             * every block a buffer still holds and marks it (ptr null), so that the buffer's going
-             * later frees nothing.
+             * \brief The exit-time release: release(), then frees the memory of every block a
+             * buffer still holds and marks it (ptr null), so that the buffer's going later
+             * frees nothing.
              *
              * Only for the release that runs as the program ends (sccd_broadphase.cuh), while the
              * runtime is whole: a buffer destroyed after it, after the runtime's own teardown,
-             * then has nothing to free. Such a buffer must not be read after it. On CUDA and AMD
-             * the exit-time release is release(): a block a buffer holds is the buffer's to free.
+             * then has nothing to free. Such a buffer must not be read after it.
              */
             void release_at_exit() {
                 release();
@@ -102,7 +100,6 @@ namespace sccd {
                     b->ptr = nullptr;
                 }
             }
-#endif
 
             /** \brief Bytes of device memory the pool's blocks hold, slot-held or not. */
             size_t held_bytes() {
@@ -114,9 +111,9 @@ namespace sccd {
 
             // Destroyed at exit after the exit-time release (it is constant-initialised in the
             // library, so its destructor is registered before any allocation registers that
-            // release). The slots' blocks no buffer holds are freed; the blocks left are detached,
-            // as buffers destroyed after the pool must not take its mutex, and each is freed by
-            // the last buffer that holds it (under chipStar the exit-time release has freed them).
+            // release), which has freed every block: the slots' blocks allocated since are freed
+            // here, and the blocks left are detached, as buffers destroyed after the pool must not
+            // take its mutex; one that still has memory is freed by the last buffer that holds it.
             ~DeviceOutputPool() {
                 release();
                 std::lock_guard<std::mutex> lock(mutex);

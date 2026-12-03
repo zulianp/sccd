@@ -1040,15 +1040,15 @@ namespace sccd {
 #endif
         }
 
-#if defined(__HIP_PLATFORM_SPIRV__)
-        // The exit-time release under chipStar: what release_cached_memory() frees, and the memory
-        // of the pool blocks that output buffers still hold, which a buffer destroyed later, after
-        // chipStar's teardown, could not free.
+        // The exit-time release (cached_memory_allocated): what release_cached_memory() frees, and
+        // the memory of the pool blocks that output buffers still hold, which a buffer destroyed
+        // later, after the runtime's own teardown, could not free.
         static void release_cached_memory_at_exit() {
             release_cached_memory_here();
             detail::device_output_pool().release_at_exit();
         }
 
+#if defined(__HIP_PLATFORM_SPIRV__)
         static bool on_main_thread() { return syscall(SYS_gettid) == getpid(); }
 
         // Armed on each thread by its first allocation (cached_memory_allocated). Its constructor
@@ -1085,12 +1085,10 @@ namespace sccd {
         // Whether the exit handler is registered and has not started yet.
         static std::atomic<bool> exit_release_registered{false};
 
-        // The exit handler. On CUDA and AMD it frees what release_cached_memory() frees; a pool
-        // block an output buffer still holds is that buffer's to free, so that a buffer read by a
-        // later destructor or a thread still running is not freed under it. Under chipStar it
-        // runs the exit-time release, on a new thread, when memory is still held: the main thread
-        // never armed its guard (only other threads called SCCD), std::exit was called from
-        // another thread, or SCCD allocated after the guard's release.
+        // The exit handler: the exit-time release. Under chipStar it runs on a new thread, when
+        // memory is still held: the main thread never armed its guard (only other threads called
+        // SCCD), std::exit was called from another thread, or SCCD allocated after the guard's
+        // release.
         static void release_cached_memory_at_exit_handler() {
             // An allocation after this point (by a later exit handler or destructor) registers it again.
             exit_release_registered.store(false);
@@ -1116,7 +1114,7 @@ namespace sccd {
                 }
             }
 #else
-            release_cached_memory_here();
+            release_cached_memory_at_exit();
 #endif
         }
 
