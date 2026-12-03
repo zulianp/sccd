@@ -123,6 +123,8 @@ namespace {
     };
 
 #ifdef SCCD_ENABLE_CUDA
+    void release_device_slots();  // the pool of device_slot, below
+
 #define ORACLE_CUDA_CHECK(call)                                                                   \
     do {                                                                                          \
         const cudaError_t _err = (call);                                                          \
@@ -136,6 +138,7 @@ namespace {
             /* to be able to tell "the GPU broke the invariant" from "the GPU was  */              \
             /* not there". */                                                                      \
             sccd::device::release_cached_memory();                                                 \
+            release_device_slots();                                                                \
             std::exit(3);                                                                          \
         }                                                                                         \
     } while (0)
@@ -165,14 +168,40 @@ namespace {
         return on;
     }
 
-    /** \brief Pooled device buffer `slot`, grown to at least `bytes` and kept for the process. */
-    inline void* device_slot(const int slot, const std::size_t bytes) {
+    // The pool's slots. release_device_slots frees them; main calls it before it returns and the
+    // failure paths before std::exit. Off chipStar the destructor frees what is left at exit; under
+    // chipStar it frees nothing, since a free after main returns faults (sccd_broadphase.cuh).
+    struct DeviceSlots {
         struct Slot {
             void* ptr = nullptr;
             std::size_t bytes = 0;
         };
-        static Slot slots[16];
-        Slot& s = slots[slot];
+        Slot slots[16];
+
+        void release() {
+            for (Slot& s : slots) {
+                if (s.ptr) cudaFree(s.ptr);
+                s = Slot{};
+            }
+        }
+
+        ~DeviceSlots() {
+#if !defined(__HIP_PLATFORM_SPIRV__)
+            release();
+#endif
+        }
+    };
+
+    DeviceSlots& device_slots() {
+        static DeviceSlots slots;
+        return slots;
+    }
+
+    void release_device_slots() { device_slots().release(); }
+
+    /** \brief Pooled device buffer `slot`, grown to at least `bytes` and kept for the process. */
+    inline void* device_slot(const int slot, const std::size_t bytes) {
+        DeviceSlots::Slot& s = device_slots().slots[slot];
         if (s.bytes < bytes) {
             if (s.ptr) ORACLE_CUDA_CHECK(cudaFree(s.ptr));
             s.ptr = nullptr;
@@ -704,7 +733,10 @@ int main(int argc, char** argv) {
     // The pipeline's cached device memory is freed before main returns, as chipStar needs
     // (sccd_broadphase.cuh); the failure paths release it before std::exit.
     struct ReleaseCachedMemory {
-        ~ReleaseCachedMemory() { sccd::device::release_cached_memory(); }
+        ~ReleaseCachedMemory() {
+            sccd::device::release_cached_memory();
+            release_device_slots();
+        }
     } release_cached_memory_at_return;
 #endif
     Options opt;
