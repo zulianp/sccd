@@ -252,25 +252,30 @@ static int test_smesh_ccd_triangle_surface_types() {
     return SMESH_TEST_SUCCESS;
 }
 
+// A vertex falls through the quad z = 0 over [-1, 1]^2, its corners wound around it as smesh stores a
+// quad. Through the centre, and through (0.8, -0.6): a point of the quad that the bilinear patch
+// through the corners taken in the stored order, a saddle across the diagonal, does not reach.
 static int test_smesh_ccd_quad_surface_types() {
     constexpr std::size_t n_points = 5;
-    const std::array<std::array<double, n_points>, 3> points_t0 = {{
-        {{0.0, -1.0, 1.0, -1.0, 1.0}},
-        {{0.0, -1.0, -1.0, 1.0, 1.0}},
-        {{1.0, 0.0, 0.0, 0.0, 0.0}},
-    }};
-    const std::array<std::array<double, n_points>, 3> points_t1 = {{
-        {{0.0, -1.0, 1.0, -1.0, 1.0}},
-        {{0.0, -1.0, -1.0, 1.0, 1.0}},
-        {{-1.0, 0.0, 0.0, 0.0, 0.0}},
-    }};
-
+    for (const double vx : {0.0, 0.8})
     for (const smesh::ElemType element_type : {smesh::QUAD4, smesh::QUADSHELL4}) {
+        const double vy = vx == 0 ? 0.0 : -0.6;
+        const std::array<std::array<double, n_points>, 3> points_t0 = {{
+            {{vx, -1.0, 1.0, -1.0, 1.0}},
+            {{vy, -1.0, -1.0, 1.0, 1.0}},
+            {{1.0, 0.0, 0.0, 0.0, 0.0}},
+        }};
+        const std::array<std::array<double, n_points>, 3> points_t1 = {{
+            {{vx, -1.0, 1.0, -1.0, 1.0}},
+            {{vy, -1.0, -1.0, 1.0, 1.0}},
+            {{-1.0, 0.0, 0.0, 0.0, 0.0}},
+        }};
+
         auto elements = smesh::create_host_buffer<smesh::idx_t>(4, 1);
         elements->data()[0][0] = 1;
         elements->data()[1][0] = 2;
-        elements->data()[2][0] = 3;
-        elements->data()[3][0] = 4;
+        elements->data()[2][0] = 4;
+        elements->data()[3][0] = 3;
 
         auto mesh = std::make_shared<smesh::Mesh>(smesh::Communicator::self(),
                                                   element_type,

@@ -2048,25 +2048,62 @@ namespace sccd {
         void init() {
             SMESH_TRACE_SCOPE("CCD::init");
 
-            auto n2n_crs = mesh_->edge_graph();
-            auto row_idx_temp = smesh::create_host_buffer<smesh::idx_t>(n2n_crs->nnz());
-            smesh::crs_to_coo(mesh_->n_nodes(), n2n_crs->rowptr()->data(), row_idx_temp->data());
-
             const int dim = mesh_->spatial_dimension();
             SMESH_ASSERT(dim == 3);
 
             const ptrdiff_t n_nodes = mesh_->n_nodes();
             const ptrdiff_t n_faces = mesh_->block(0)->n_elements();
-            const ptrdiff_t n_edges = n2n_crs->nnz();
+
+            // Each edge once, as (lower node, higher node). smesh's edge graph is upper triangular for
+            // simplices, but holds every edge in both directions otherwise (quads): there the lower
+            // half is dropped.
+            auto n2n_crs = mesh_->edge_graph();
+            const auto* const rowptr = n2n_crs->rowptr()->data();
+            auto e1_host = n2n_crs->colidx();
+            const smesh::idx_t* const colidx = e1_host->data();
+            ptrdiff_t n_edges = 0;
+            for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+                for (auto k = rowptr[i]; k < rowptr[i + 1]; ++k) n_edges += colidx[k] > (smesh::idx_t)i;
+            }
+            auto e0_host = smesh::create_host_buffer<smesh::idx_t>(n_edges);
+            if (n_edges == (ptrdiff_t)n2n_crs->nnz()) {
+                smesh::crs_to_coo(n_nodes, rowptr, e0_host->data());
+            } else {
+                auto upper = smesh::create_host_buffer<smesh::idx_t>(n_edges);
+                ptrdiff_t e = 0;
+                for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+                    for (auto k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+                        if (!(colidx[k] > (smesh::idx_t)i)) continue;
+                        e0_host->data()[e] = (smesh::idx_t)i;
+                        upper->data()[e] = colidx[k];
+                        e++;
+                    }
+                }
+                e1_host = upper;
+            }
+
+            // smesh winds a quad's corners around it; the vertex-quad narrow phase reads them in
+            // lexicographic order over the parameter square, (0,0) (1,0) (0,1) (1,1)
+            // (sccd_narrowphase_quad.hpp): the last two swap.
+            smesh::SharedBuffer<smesh::idx_t*> lexicographic;
+            if (face_element_type_ == smesh::QUADSHELL4) {
+                lexicographic = smesh::create_host_buffer<smesh::idx_t>(4, n_faces);
+                const smesh::idx_t* const* const wound = mesh_->block(0)->elements()->data();
+                smesh::idx_t* const* const out = lexicographic->data();
+                const int from[4] = {0, 1, 3, 2};
+                for (int k = 0; k < 4; ++k) {
+                    for (ptrdiff_t f = 0; f < n_faces; ++f) out[k][f] = wound[from[k]][f];
+                }
+            }
 
             if (execution_space_ == smesh::EXECUTION_SPACE_HOST) {
-                e0_ = row_idx_temp;
-                e1_ = n2n_crs->colidx();
-                faces_ = mesh_->block(0)->elements();
+                e0_ = e0_host;
+                e1_ = e1_host;
+                faces_ = lexicographic ? lexicographic : mesh_->block(0)->elements();
             } else {
-                e0_ = smesh::to_device(row_idx_temp);
-                e1_ = smesh::to_device(n2n_crs->colidx());
-                faces_ = mesh_->block(0)->device_elements_SoA();
+                e0_ = smesh::to_device(e0_host);
+                e1_ = smesh::to_device(e1_host);
+                faces_ = lexicographic ? smesh::to_device(lexicographic) : mesh_->block(0)->device_elements_SoA();
             }
 
             edges_ = smesh::create_2d(std::vector{e0_, e1_});
