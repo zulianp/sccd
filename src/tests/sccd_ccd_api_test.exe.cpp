@@ -14,10 +14,16 @@
 #include "sccd_smesh_ccd.hpp"
 #include "smesh_mesh.hpp"
 #include "smesh_test.hpp"
+#if defined(SCCD_ENABLE_CUDA)
+#include "smesh_device_buffer.hpp"
+#endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -437,6 +443,138 @@ namespace {
         return SMESH_TEST_SUCCESS;
     }
 
+#if defined(SCCD_ENABLE_CUDA)
+    // Two warped sheets of n x n quads: A falls into B while it shears, its
+    // nodes jittered (most along z) so its quads twist: all four kinds of
+    // contact occur, and the sheets cross at the end. The device face-face query must
+    // give the host's typed impacts, and the static count the host's.
+    struct SheetScene {
+        std::shared_ptr<smesh::Mesh> mesh;
+        smesh::SharedBuffer<T*> p0, p1;
+    };
+
+    SheetScene two_sheets(const int n) {
+        const int nn = (n + 1) * (n + 1), nq = n * n;
+        auto elements = smesh::create_host_buffer<smesh::idx_t>(4, 2 * nq);
+        auto rest = smesh::create_host_buffer<smesh::geom_t>(3, 2 * nn);
+        SheetScene sc;
+        sc.p0 = smesh::create_host_buffer<T>(3, 2 * nn);
+        sc.p1 = smesh::create_host_buffer<T>(3, 2 * nn);
+        uint64_t state = 12345;
+        auto jitter = [&]() {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            return (double)(state >> 11) / 9007199254740992.0 - 0.5;
+        };
+        const double pi = 3.14159265358979323846;
+        for (int sheet = 0; sheet < 2; ++sheet) {
+            for (int j = 0; j <= n; ++j) {
+                for (int i = 0; i <= n; ++i) {
+                    const int v = sheet * nn + j * (n + 1) + i;
+                    const double x = (double)i / n, y = (double)j / n;
+                    double a0[3], a1[3];
+                    if (sheet == 0) {
+                        const double w = 0.03 * std::sin(2 * pi * x) * std::cos(2 * pi * y);
+                        a0[0] = x;
+                        a0[1] = y;
+                        a0[2] = 0.06 + w;
+                        a1[0] = x + 0.08 * y;
+                        a1[1] = y;
+                        a1[2] = w;
+                    } else {
+                        const double w = 0.02 * std::cos(3 * pi * x) * std::sin(pi * y);
+                        a0[0] = a1[0] = x + 0.5 / n;
+                        a0[1] = a1[1] = y + 0.5 / n;
+                        a0[2] = w;
+                        a1[2] = w + 0.01;
+                    }
+                    for (int d = 0; d < 3; ++d) {
+                        const double jit = (d == 2 ? 1.2 : 0.15) / n * jitter();
+                        sc.p0->data()[d][v] = a0[d] + jit;
+                        sc.p1->data()[d][v] = a1[d] + jit;
+                        rest->data()[d][v] = (smesh::geom_t)sc.p0->data()[d][v];
+                    }
+                }
+            }
+            const int wound[4] = {0, 1, 3, 2};
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < n; ++i) {
+                    const int q = sheet * nq + j * n + i, v = sheet * nn + j * (n + 1) + i;
+                    const int lex[4] = {v, v + 1, v + n + 1, v + n + 2};
+                    for (int k = 0; k < 4; ++k) elements->data()[k][q] = lex[wound[k]];
+                }
+            }
+        }
+        sc.mesh = std::make_shared<smesh::Mesh>(smesh::Communicator::self(), smesh::QUADSHELL4, elements, rest);
+        return sc;
+    }
+
+    using Impact = std::tuple<int, smesh::idx_t, smesh::idx_t, T>;
+
+    std::vector<Impact> face_face_impacts(const SheetScene& sc, const smesh::ExecutionSpace es, const T ms) {
+        auto ccd = sccd::CCD<T>::create(sc.mesh, es);
+        const bool dev = es == smesh::EXECUTION_SPACE_DEVICE;
+        smesh::SharedBuffer<int8_t> kind;
+        smesh::SharedBuffer<smesh::idx_t> first, second;
+        smesh::SharedBuffer<T> tois;
+        ccd->find_face_face_impacts(dev ? smesh::to_device(sc.p0) : sc.p0, dev ? smesh::to_device(sc.p1) : sc.p1, kind,
+                                    first, second, tois, 69, 1e-8, ms);
+        if (dev) {
+            kind = smesh::to_host(kind);
+            first = smesh::to_host(first);
+            second = smesh::to_host(second);
+            tois = smesh::to_host(tois);
+        }
+        std::vector<Impact> out;
+        for (ptrdiff_t i = 0; i < kind->size(); ++i) {
+            if (kind->data()[i] >= 0)
+                out.emplace_back(kind->data()[i], first->data()[i], second->data()[i], tois->data()[i]);
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    int test_face_face_device_matches_host() {
+        const SheetScene sc = two_sheets(10);
+        const T ms = 1e-3;
+        const auto host = face_face_impacts(sc, smesh::EXECUTION_SPACE_HOST, ms);
+        const auto device = face_face_impacts(sc, smesh::EXECUTION_SPACE_DEVICE, ms);
+        int kinds[4] = {0, 0, 0, 0};
+        for (const auto& h : host) kinds[std::get<0>(h)]++;
+        std::printf("  sheets: %zu impacts on the host (VF %d, EE %d, EF %d, FF %d), %zu on the device\n", host.size(),
+                    kinds[0], kinds[1], kinds[2], kinds[3], device.size());
+        SMESH_TEST_ASSERT(kinds[sccd::ff::kFaceFace] > 10 && kinds[sccd::ff::kVertexFace] > 10 && kinds[sccd::ff::kEdgeEdge] > 10);
+        SMESH_TEST_EQ((long)device.size(), (long)host.size());
+        size_t differ = 0;
+        T worst = 0;
+        for (size_t i = 0; i < std::min(host.size(), device.size()); ++i) {
+            const auto& h = host[i];
+            const auto& d = device[i];
+            if (std::get<0>(h) != std::get<0>(d) || std::get<1>(h) != std::get<1>(d) || std::get<2>(h) != std::get<2>(d)) {
+                if (differ++ < 5)
+                    std::printf("  differ: host kind %d (%d, %d) t %.9f, device kind %d (%d, %d) t %.9f\n", std::get<0>(h),
+                                std::get<1>(h), std::get<2>(h), std::get<3>(h), std::get<0>(d), std::get<1>(d),
+                                std::get<2>(d), std::get<3>(d));
+                continue;
+            }
+            worst = std::max(worst, std::abs(std::get<3>(h) - std::get<3>(d)));
+        }
+        std::printf("  %zu differ, worst time difference %.3e\n", differ, worst);
+        SMESH_TEST_EQ((long)differ, 0l);
+        SMESH_TEST_ASSERT(worst <= 1e-9);
+
+        auto host_ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_HOST);
+        auto device_ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_DEVICE);
+        ptrdiff_t hu = -1, du = -1;
+        const ptrdiff_t hn = host_ccd->count_face_face_intersections(sc.p1, 69, 1e-8, &hu);
+        const ptrdiff_t dn = device_ccd->count_face_face_intersections(smesh::to_device(sc.p1), 69, 1e-8, &du);
+        std::printf("  intersecting at t = 1: host %td (%td undecided), device %td (%td undecided)\n", hn, hu, dn, du);
+        SMESH_TEST_ASSERT(hn > 0);
+        SMESH_TEST_EQ((long)dn, (long)hn);
+        SMESH_TEST_EQ((long)du, (long)hu);
+        return SMESH_TEST_SUCCESS;
+    }
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -448,6 +586,9 @@ int main(int argc, char** argv) {
         SMESH_RUN_TEST(test_tuner_does_not_change_the_answer);
         SMESH_RUN_TEST(test_skin_edges_each_once);
         SMESH_RUN_TEST(test_face_face_contacts);
+#if defined(SCCD_ENABLE_CUDA)
+        SMESH_RUN_TEST(test_face_face_device_matches_host);
+#endif
     }
     SMESH_UNIT_TEST_FINALIZE();
     return SMESH_UNIT_TEST_ERR();
