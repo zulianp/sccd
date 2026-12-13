@@ -376,6 +376,40 @@ namespace {
               "vertex-first with a witness: t %.9f, named %d (%d) / %d", t, fa, ia, fb);
     }
 
+    // ------------------------------------------------- 3b. starting within ms
+
+    // Two parallel squares 1e-3 apart, ten times closer than the witness
+    // distance. A fixed witness would report 0 whatever the motion; the
+    // relative one (half the start distance) reports nothing when they part,
+    // and the time the gap halves when they close.
+    void test_close_start() {
+        for (const double closing : {-0.5e-3, 2e-3}) {  // gap at the end: 1.5e-3, then -1e-3 (contact at 0.5)
+            ff::Query q;
+            for (int e = 0; e < 2; ++e) {
+                for (int k = 0; k < 4; ++k) {
+                    const double s = (k & 1) ? 1 : 0, t = (k & 2) ? 1 : 0;
+                    q.a[e][k][0] = -0.5 + s;
+                    q.a[e][k][1] = -0.5 + t;
+                    q.a[e][k][2] = 1e-3 - (e ? closing : 0.0);
+                    q.b[e][k][0] = -0.6 + 1.2 * s;
+                    q.b[e][k][1] = -0.6 + 1.2 * t;
+                    q.b[e][k][2] = 0;
+                }
+            }
+            double t = 1;
+            ff::Domain box;
+            const bool found = solve(q, 1e-8, t, box, 1e-2);
+            if (closing < 0) {
+                CHECK(!found, "parting from 1e-3: reported %.9f, expected no contact", t);
+            } else {
+                // Contact at 0.5, the gap halved at 0.25: the time is between (the witness
+                // only accepts boxes the search could not exclude).
+                CHECK(found && t > 0.2 && t <= 0.5, "closing from 1e-3: reported %.9f, expected in (0.2, 0.5]", t);
+            }
+            std::printf("  start 1e-3 apart, %s: %s %.6f\n", closing < 0 ? "parting" : "closing", found ? "contact" : "none", t);
+        }
+    }
+
     // ---------------------------------------------------------------- 4. no contact
 
     void test_no_contact() {
@@ -513,6 +547,7 @@ int main() {
     test_face_face_event();
     test_edge_face_event();
     test_vertex_first();
+    test_close_start();
     test_no_contact();
     test_scale();
     test_narrow_phase_arrays();

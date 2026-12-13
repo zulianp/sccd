@@ -130,10 +130,22 @@
  * space keeps the search near the first contact instead of covering the later
  * ones. SCCD_FF_TAU_BIAS stops that once time is much finer than space.
  *
+ * The witness is relative to where the patches start: the point tested must
+ * also have closed its own gap at tau = 0 to SCCD_FF_WITNESS_RATIO of it.
+ * Two patches already within ms then report the time some point halves its
+ * distance, not 0: a solver moving 0.9 of the reported time along its path
+ * keeps moving, where a plain witness stopped it for good (an active pair of
+ * a contact solve can sit at any distance below its offset), and patches
+ * parting report nothing. A per-point test, not one against the patches'
+ * start distance: a distance found by local search can come from a local
+ * minimum, and the plain test then fires at the start again. Like every
+ * acceptance it only ends the search earlier, so the time is still never
+ * late.
+ *
  * A box starting at tau = 0 is not accepted as a root (TightInclusion's
  * no_zero_toi: a contact reported at exactly the start stalls a solver); it
- * splits along time next. A witness at tau = 0 is accepted: the patches are
- * within ms at the start, and the time reported is 0.
+ * splits along time next. A witness is never at tau = 0 (its point would
+ * have to be closer than itself).
  *
  * Bounded work: a box at the depth limit is accepted, and a search that fills
  * its queue (SCCD_FF_QUEUE_CAP boxes) or splits SCCD_FF_MAX_BOXES boxes stops
@@ -187,6 +199,11 @@
 // least this share of the widest parameter's.
 #ifndef SCCD_FF_TAU_BIAS
 #define SCCD_FF_TAU_BIAS 0.25
+#endif
+// A witness point must have closed its distance at the start of the step to
+// this share of it.
+#ifndef SCCD_FF_WITNESS_RATIO
+#define SCCD_FF_WITNESS_RATIO 0.5
 #endif
 
 SCCD_FP_STRICT_BEGIN
@@ -493,15 +510,21 @@ namespace sccd {
             return clear;
         }
 
-        /// Whether F at the box's earliest time and parameter centre is within ms.
+        /// Whether F at the box's earliest time and parameter centre is within ms,
+        /// and within SCCD_FF_WITNESS_RATIO of F there at tau = 0.
         SCCD_FF_HD inline bool witness(const Query& q, const Domain& box) {
             TC x[kAxes];
             x[TAU] = box.lo[TAU];
 #pragma unroll
             for (int k = 1; k < kAxes; ++k) x[k] = TC(0.5) * (box.lo[k] + box.hi[k]);
-            TC F[3];
+            TC F[3], F0[3];
             eval_F(q, x, F);
-            return F[0] * F[0] + F[1] * F[1] + F[2] * F[2] <= q.ms * q.ms;
+            const TC f2 = F[0] * F[0] + F[1] * F[1] + F[2] * F[2];
+            if (!(f2 <= q.ms * q.ms)) return false;
+            x[TAU] = TC(0);
+            eval_F(q, x, F0);
+            const TC r = TC(SCCD_FF_WITNESS_RATIO);
+            return f2 <= r * r * (F0[0] * F0[0] + F0[1] * F0[1] + F0[2] * F0[2]);
         }
 
         // ------------------------------------------------------------------
