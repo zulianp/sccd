@@ -204,6 +204,7 @@ table from host code.
 | Cell-list broad phase | `sccd::device::cell2d_*` | `sccd_cell2d_broadphase.cuh` |
 | Narrow phase, triangles | `sccd::device::narrow_phase_vf`, `narrow_phase_ee` | `sccd_narrowphase.cuh` |
 | Narrow phase, quads | `sccd::device::narrow_phase_vq` | `sccd_narrowphase_vq.cuh` |
+| Face-face, quads | `sccd::device::narrow_phase_ff`, `narrow_phase_ff_static`, `typed_contacts` | `sccd_narrowphase_ff.cuh` |
 
 The broad phase is count-then-fill on both processors: the count pass writes
 prefix offsets, so the exact output size is known before a pair is written. Read
@@ -293,4 +294,10 @@ ccd->narrow_phase(max_toi, vf_tois, ee_tois, max_depth, tol);
 by reference in any wrapper you write around this.
 
 Quads are handled on the device as well as triangles; `QUADSHELL4` meshes
-dispatch to the vertex-quad kernel automatically.
+dispatch to the vertex-quad kernel automatically, and `find_face_face_impacts`
+and `count_face_face_intersections` run there too.
+
+The face-face kernel runs one thread per candidate, with its search queue in
+local memory: `SCCD_FF_QUEUE_CAP` boxes of 88 bytes, 45 KB a thread at the
+default 512. A query that fills its queue stops with an early time, never a
+late one (see [`ENVIRONMENT.md`](ENVIRONMENT.md#face-face-search-limits)).

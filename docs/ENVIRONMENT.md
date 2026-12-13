@@ -63,6 +63,19 @@ the certified numerical error bound, which neither touches.
 `SCCD_REFINE` is the one of the three the library does read, in
 `narrow_phase_vf` and `narrow_phase_ee`.
 
+## Face-face search limits
+
+These are compile-time macros (`-D...`), not environment variables. Each
+limit, when reached, ends the search with an early time, never a late one.
+
+| Macro | Default | Effect |
+|---|---|---|
+| `SCCD_FF_MAX_DEPTH` | `128` | Depth at which a box is accepted at its earliest time. |
+| `SCCD_FF_QUEUE_CAP` | `512` | Boxes the best-first queue holds; per thread on the device, 88 bytes each. |
+| `SCCD_FF_MAX_BOXES` | `16384` | Boxes one query may split. |
+| `SCCD_FF_TAU_BIAS` | `0.25` | Time is split first while its scaled width is at least this share of the widest parameter's. |
+| `SCCD_FF_WITNESS_RATIO` | `0.5` | A witness point (within `ms`) must also have closed its distance at the start of the step to this share of it. Faces that start within `ms` then report when they have closed in, not 0, and faces parting report nothing. |
+
 ## CUDA tuning
 
 | Variable | Type | Default | Effect |

@@ -144,8 +144,8 @@
  *
  * A box starting at tau = 0 is not accepted as a root (TightInclusion's
  * no_zero_toi: a contact reported at exactly the start stalls a solver); it
- * splits along time next. A witness is never at tau = 0 (its point would
- * have to be closer than itself).
+ * splits along time next. A witness at tau = 0 needs a point that is
+ * already touching.
  *
  * Bounded work: a box at the depth limit is accepted, and a search that fills
  * its queue (SCCD_FF_QUEUE_CAP boxes) or splits SCCD_FF_MAX_BOXES boxes stops

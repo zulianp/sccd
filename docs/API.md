@@ -224,6 +224,47 @@ ccd.narrow_phase_fv(toi, vf_tois, max_depth, tol, sccd::ToiOutput::Earliest);
 the search on the way in and, for `ToiOutput::Earliest`, comes back holding the
 earliest time of impact.
 
+### Face-face queries on quad meshes
+
+On a `QUADSHELL4` mesh (`has_face_face()`), two more calls find the contacts
+vertex-face and edge-edge miss on curved faces:
+
+```cpp
+smesh::SharedBuffer<int8_t> kind;                  // ff::ContactKind, -1 for none
+smesh::SharedBuffer<smesh::idx_t> first, second;   // the features that meet
+smesh::SharedBuffer<double> tois;                  // 1 for none
+ccd->find_face_face_impacts(points_t0, points_t1, kind, first, second, tois,
+                            max_depth, tol, ms);
+
+ptrdiff_t undecided = 0;
+ptrdiff_t crossing = ccd->count_face_face_intersections(points, max_depth, tol, &undecided);
+```
+
+| `kind` | `first` | `second` |
+|---|---|---|
+| `kVertexFace` (0) | node | face |
+| `kEdgeEdge` (1) | lower edge | higher edge |
+| `kEdgeFace` (2) | edge | face |
+| `kFaceFace` (3) | lower face | higher face |
+
+There is one entry per candidate pair of faces sharing no node. Edges are
+numbered as `edges()` numbers them, and `face_edges()` gives each face's four.
+Several candidates can report one event, for instance a vertex seen from the
+faces around it, with the same kind and ids.
+
+The time is never later than the first contact. It is the earliest found at
+which the faces are within `ms` of each other, with the point found also
+having closed half its own distance at the start of the step, or meet to
+within `tol`. A solver keeping contacts at an offset passes a fraction of it
+as `ms`: proving faces apart down to a gap g costs about
+(curvature × size²) / g boxes, so `ms = 0` (exact roots to `tol`) is affordable
+only away from tangential approach. `count_face_face_intersections` reports in
+`undecided` the pairs its budget could not settle (faces touching tangentially
+within a tiny gap).
+
+Both calls run on the host and on the device. The face-face candidates come
+from their own broad phase over the faces' swept boxes.
+
 One caveat worth knowing: **smesh stores coordinates as `float`**
 (`typedef float geom_t`). The root finders still compute in double, but the
 geometry they are handed has been rounded on the way into the mesh. If you are
