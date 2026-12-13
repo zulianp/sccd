@@ -288,6 +288,155 @@ namespace {
         return SMESH_TEST_SUCCESS;
     }
 
+    // ---- Face-face on quad skins --------------------------------------------
+    //
+    // Two quads sharing no node, as a QUADSHELL4 mesh (smesh winds the corners
+    // cyclically; the CCD reads them lexicographically). Each scene's contact is
+    // known: the face-face query must report it, typed, and the vertex-face and
+    // edge-edge queries, for the two curved scenes, must not see it at all --
+    // which is why the face-face query exists.
+
+    // Corners of one quad, lexicographic, at both ends of the step: [end][corner][xyz].
+    using QuadMotion = std::array<std::array<std::array<double, 3>, 4>, 2>;
+
+    struct QuadScene {
+        std::shared_ptr<smesh::Mesh> mesh;
+        smesh::SharedBuffer<T*> p0, p1;
+    };
+
+    QuadScene two_quads(const QuadMotion& a, const QuadMotion& b) {
+        auto elements = smesh::create_host_buffer<smesh::idx_t>(4, 2);
+        const int wound[4] = {0, 1, 3, 2};  // cyclic position k holds lexicographic corner wound[k]
+        for (int k = 0; k < 4; ++k) {
+            elements->data()[k][0] = wound[k];
+            elements->data()[k][1] = 4 + wound[k];
+        }
+        auto rest = smesh::create_host_buffer<smesh::geom_t>(3, 8);
+        QuadScene sc;
+        sc.p0 = smesh::create_host_buffer<T>(3, 8);
+        sc.p1 = smesh::create_host_buffer<T>(3, 8);
+        for (int k = 0; k < 4; ++k) {
+            for (int d = 0; d < 3; ++d) {
+                rest->data()[d][k] = (smesh::geom_t)a[0][k][d];
+                rest->data()[d][4 + k] = (smesh::geom_t)b[0][k][d];
+                sc.p0->data()[d][k] = a[0][k][d];
+                sc.p1->data()[d][k] = a[1][k][d];
+                sc.p0->data()[d][4 + k] = b[0][k][d];
+                sc.p1->data()[d][4 + k] = b[1][k][d];
+            }
+        }
+        sc.mesh = std::make_shared<smesh::Mesh>(smesh::Communicator::self(), smesh::QUADSHELL4, elements, rest);
+        return sc;
+    }
+
+    // z = uv + c over (u, v) in [-1, 1]^2 with x, y affine in (u, v).
+    QuadMotion saddle(const double xu[2], const double xv[2], const double c0, const double c1) {
+        QuadMotion m;
+        for (int e = 0; e < 2; ++e) {
+            for (int k = 0; k < 4; ++k) {
+                const double u = (k & 1) ? 1 : -1, v = (k & 2) ? 1 : -1;
+                m[e][k] = {xu[0] * u + xv[0] * v, xu[1] * u + xv[1] * v, u * v + (e ? c1 : c0)};
+            }
+        }
+        return m;
+    }
+
+    // The vertex-face and edge-edge queries' earliest time.
+    double vf_ee_earliest(const QuadScene& sc) {
+        auto ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_HOST);
+        T toi = 1;
+        ccd->find_earliest_impact_time(sc.p0, sc.p1, toi, 69, 1e-8);
+        return toi;
+    }
+
+    int test_face_face_contacts() {
+        const double r2 = std::sqrt(2.0), r3 = std::sqrt(3.0);
+        const double ms = 1e-2;
+
+        // Face-face: z = 2x^2 - y^2 and z = 0.5x^2 - 3y^2 + c, c from -0.05 to
+        // 0.05: interiors meet at the origin at t = 0.5, nothing else comes near.
+        {
+            const double au[2] = {1 / (2 * r2), -0.5}, av[2] = {1 / (2 * r2), 0.5};
+            const double bu[2] = {1 / r2, -1 / (2 * r3)}, bv[2] = {1 / r2, 1 / (2 * r3)};
+            const QuadScene sc = two_quads(saddle(au, av, 0, 0), saddle(bu, bv, -0.05, 0.05));
+            auto ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_HOST);
+            smesh::SharedBuffer<int8_t> kind;
+            smesh::SharedBuffer<smesh::idx_t> first, second;
+            smesh::SharedBuffer<T> tois;
+            ccd->find_face_face_impacts(sc.p0, sc.p1, kind, first, second, tois, 69, 1e-8, ms);
+            SMESH_TEST_EQ((long)kind->size(), 1l);
+            std::printf("  face-face saddles: kind %d (%d, %d) toi %.6f; vertex-face/edge-edge toi %.3f\n",
+                        kind->data()[0], first->data()[0], second->data()[0], tois->data()[0], vf_ee_earliest(sc));
+            SMESH_TEST_EQ((int)kind->data()[0], (int)sccd::ff::kFaceFace);
+            SMESH_TEST_EQ(first->data()[0], 0);
+            SMESH_TEST_EQ(second->data()[0], 1);
+            SMESH_TEST_ASSERT(tois->data()[0] <= 0.5 && tois->data()[0] > 0.39);
+            SMESH_TEST_ASSERT(vf_ee_earliest(sc) == 1.0);
+            SMESH_TEST_EQ((long)ccd->count_face_face_intersections(sc.p0, 69, 1e-8), 0l);
+            ptrdiff_t undecided = -1;
+            SMESH_TEST_EQ((long)ccd->count_face_face_intersections(sc.p1, 69, 1e-8, &undecided), 1l);
+            SMESH_TEST_EQ((long)undecided, 0l);
+        }
+
+        // Edge-face: a vertical quad whose bottom edge (side 0) runs along
+        // y = -x over the saddle z = xy, from height 0.5 to -0.5. Its middle
+        // meets the saddle at t = 0.5; its ends, over z = -0.81, never do.
+        {
+            const double xu[2] = {1, 0}, xv[2] = {0, 1};
+            QuadMotion a;
+            for (int e = 0; e < 2; ++e) {
+                for (int k = 0; k < 4; ++k) {
+                    const double x = (k & 1) ? 0.9 : -0.9;
+                    a[e][k] = {x, -x, (e ? -0.5 : 0.5) + ((k & 2) ? 1.0 : 0.0)};
+                }
+            }
+            const QuadScene sc = two_quads(a, saddle(xu, xv, 0, 0));
+            auto ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_HOST);
+            smesh::SharedBuffer<int8_t> kind;
+            smesh::SharedBuffer<smesh::idx_t> first, second;
+            smesh::SharedBuffer<T> tois;
+            ccd->find_face_face_impacts(sc.p0, sc.p1, kind, first, second, tois, 69, 1e-8, 1e-3);
+            const smesh::idx_t bottom = ccd->face_edges()->data()[0][0];
+            std::printf("  edge-face: kind %d (%d, %d) toi %.6f, bottom edge %d; vertex-face/edge-edge toi %.3f\n",
+                        kind->data()[0], first->data()[0], second->data()[0], tois->data()[0], bottom,
+                        vf_ee_earliest(sc));
+            SMESH_TEST_EQ((int)kind->data()[0], (int)sccd::ff::kEdgeFace);
+            SMESH_TEST_EQ(first->data()[0], bottom);
+            SMESH_TEST_EQ(second->data()[0], 1);
+            const auto& edges = ccd->edges()->data();
+            SMESH_TEST_ASSERT(edges[0][bottom] == 0 && edges[1][bottom] == 1);
+            SMESH_TEST_ASSERT(tois->data()[0] <= 0.5 && tois->data()[0] > 0.498);
+            SMESH_TEST_ASSERT(vf_ee_earliest(sc) == 1.0);
+        }
+
+        // Vertex-face: a flat square tilted about its diagonal falls corner
+        // first onto a flat square. The face-face query sees it too, and names
+        // it as the vertex-face query does: (node 0, face 1).
+        {
+            QuadMotion a, b;
+            for (int e = 0; e < 2; ++e) {
+                for (int k = 0; k < 4; ++k) {
+                    const double s = (k & 1) ? 1 : 0, t = (k & 2) ? 1 : 0;
+                    a[e][k] = {-0.3 + 0.6 * s, -0.3 + 0.6 * t, (e ? -0.5 : 0.5) + 0.2 * (s + t)};
+                    b[e][k] = {-1 + 2 * s, -1 + 2 * t, 0.0};
+                }
+            }
+            const QuadScene sc = two_quads(a, b);
+            auto ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_HOST);
+            smesh::SharedBuffer<int8_t> kind;
+            smesh::SharedBuffer<smesh::idx_t> first, second;
+            smesh::SharedBuffer<T> tois;
+            ccd->find_face_face_impacts(sc.p0, sc.p1, kind, first, second, tois, 69, 1e-8, 1e-3);
+            std::printf("  vertex-face: kind %d (%d, %d) toi %.6f; vertex-face/edge-edge toi %.6f\n", kind->data()[0],
+                        first->data()[0], second->data()[0], tois->data()[0], vf_ee_earliest(sc));
+            SMESH_TEST_EQ((int)kind->data()[0], (int)sccd::ff::kVertexFace);
+            SMESH_TEST_EQ(first->data()[0], 0);
+            SMESH_TEST_EQ(second->data()[0], 1);
+            SMESH_TEST_ASSERT(tois->data()[0] <= 0.5 && tois->data()[0] > 0.498);
+        }
+        return SMESH_TEST_SUCCESS;
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -298,6 +447,7 @@ int main(int argc, char** argv) {
         SMESH_RUN_TEST(test_staged_matches_oneshot);
         SMESH_RUN_TEST(test_tuner_does_not_change_the_answer);
         SMESH_RUN_TEST(test_skin_edges_each_once);
+        SMESH_RUN_TEST(test_face_face_contacts);
     }
     SMESH_UNIT_TEST_FINALIZE();
     return SMESH_UNIT_TEST_ERR();

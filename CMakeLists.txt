@@ -305,6 +305,7 @@ set(SCCD_PUBLIC_HEADERS
   # Entry points.
   src/narrowphase/sccd_narrowphase.hpp
   src/narrowphase/sccd_narrowphase_quad.hpp
+  src/narrowphase/sccd_narrowphase_ff.hpp
   src/broadphase/sccd_broadphase_sweep.hpp
   src/broadphase/sccd_broadphase_cell2d.hpp
   src/broadphase/sccd_broadphase_strategy.hpp
@@ -314,6 +315,7 @@ set(SCCD_PUBLIC_HEADERS
   # Implementation headers, public because the entry points include them.
   src/narrowphase/sccd_rootfinder.hpp
   src/narrowphase/sccd_rootfinder_quad.hpp
+  src/narrowphase/sccd_rootfinder_ff.hpp
   src/narrowphase/sccd_narrowphase_tight.hpp
   src/core/sccd_aabb.hpp
   src/core/sccd_math.hpp
@@ -329,6 +331,7 @@ set(SCCD_PUBLIC_HEADERS
 set(SCCD_PUBLIC_CUDA_HEADERS
   src/cuda/sccd_narrowphase.cuh
   src/cuda/sccd_narrowphase_vq.cuh
+  src/cuda/sccd_narrowphase_ff.cuh
   src/cuda/sccd_broadphase.cuh
   src/cuda/sccd_device_output_pool.cuh
   src/cuda/sccd_device_free.cuh
