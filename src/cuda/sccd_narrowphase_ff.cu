@@ -1,7 +1,9 @@
 #include "sccd_narrowphase_ff.cuh"
 
 #include "sccd_cuda_base.cuh"
+#include "sccd_device_box_search.cuh"
 #include "sccd_device_free.cuh"
+#include "sccd_device_workspace.cuh"
 #include "sccd_rootfinder_ff.hpp"
 
 #include <cfloat>
@@ -14,19 +16,6 @@ namespace sccd {
         namespace {
 
             using ff::TC;
-
-            static inline __device__ double atomic_min_double(double* addr, const double value) {
-                unsigned long long int* as_ull = (unsigned long long int*)addr;
-                unsigned long long int old = *as_ull;
-                unsigned long long int assumed;
-                do {
-                    const double current = __longlong_as_double(old);
-                    if (current <= value) return current;
-                    assumed = old;
-                    old = atomicCAS(as_ull, assumed, __double_as_longlong(value));
-                } while (assumed != old);
-                return __longlong_as_double(old);
-            }
 
             template <typename T, typename I>
             static inline __device__ void load(const T* const* x0, const T* const* x1, const I* const* q,
@@ -52,66 +41,101 @@ namespace sccd {
                 const void* r[4];
             };
 
-            template <typename T, typename I>
-            __global__ void narrow_phase_ff_kernel(const size_t n,
-                                                   const I* const SCCD_RESTRICT a,
-                                                   const I* const SCCD_RESTRICT b,
-                                                   const Rows3 p0,
-                                                   const Rows3 p1,
-                                                   const size_t stride,
-                                                   const Rows4 quads,
-                                                   const TC max_toi,
-                                                   double* const SCCD_RESTRICT shared_toi,
-                                                   T* const SCCD_RESTRICT toi,
-                                                   uint8_t* const SCCD_RESTRICT contact,
-                                                   const int max_depth,
-                                                   const TC tol,
-                                                   const TC ms,
-                                                   const ToiOutput toi_output) {
-                const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-                if (i >= n) return;
+            /// The children of one split (box_search keeps one and shares the rest).
+            struct KidSink {
+                ff::Domain* k;
+                int n;
+                __device__ bool full() const { return false; }
+                __device__ TC earliest() const { return TC(DBL_MAX); }
+                __device__ void push(const ff::Domain& b) { k[n++] = b; }
+            };
 
-                ff::Query q;
-                load<T, I>((const T* const*)p0.r, (const T* const*)p1.r, (const I* const*)quads.r, stride, a[i], b[i], q);
+            /**
+             * \brief The face-face search as a box_search problem: the split is
+             * ff::split_box, the host's, and an acceptance's key carries its time
+             * and its contact class (ff::contact_class; for the static search,
+             * the box's flags at time 0).
+             */
+            template <typename T, typename I, bool Static>
+            struct FfProblem {
+                using Box = ff::Domain;
+                using State = ff::Query;
 
-                TC t_max = (toi_output == ToiOutput::Earliest) ? *shared_toi : max_toi;
-                if (t_max > max_toi) t_max = max_toi;
-                ff::prepare(q, tol, ms, fmin(t_max, TC(1)));
+                unsigned long long* keys;
+                bool per_query;
+                int n;
+                const I* a;
+                const I* b;
+                Rows3 p0, p1;
+                size_t stride;
+                Rows4 quads;
+                TC tol, ms, t_hi;
+                int depth_limit;
 
-                ff::Domain queue[ff::kQueueCap];
-                TC t = t_max;
-                ff::Domain box;
-                const bool found = ff::find_root(q, max_depth, t_max, queue, t, box);
-
-                if (toi_output == ToiOutput::Earliest) {
-                    if (found) atomic_min_double(shared_toi, (double)t);
-                } else {
-                    // Narrow toward negative infinity: an earlier time is safe.
-                    const TC tt = found ? t : max_toi;
-                    toi[i] = sizeof(T) == sizeof(float) ? (T)__double2float_rd(tt) : (T)tt;
-                    if (contact) contact[i] = found ? ff::contact_class(q, box) : ff::kNoContact;
+                __device__ void load(const int i, State& q) const {
+                    sccd::device::load<T, I>((const T* const*)p0.r, (const T* const*)p1.r, (const I* const*)quads.r,
+                                             stride, a[i], b[i], q);
+                    ff::prepare(q, tol, Static ? TC(0) : ms, Static ? TC(0) : t_hi);
                 }
+                __device__ Box root(const State&) const { return ff::root_domain(Static ? TC(0) : t_hi); }
+                __device__ double start(const Box& box) const { return box.lo[ff::TAU]; }
+                __device__ void clip(Box& box, const double bound) const {
+                    if (!Static) box.hi[ff::TAU] = fmin(box.hi[ff::TAU], bound);
+                }
+                __device__ int split(const State& q, const Box& box, double& bound, Box kids[box_search::kMaxKids],
+                                     unsigned long long& key) const {
+                    KidSink sink{kids, 0};
+                    Box acc;
+                    bool found = false;
+                    TC t = bound;
+                    ff::split_box<Static>(q, box, depth_limit, t, sink, acc, found);
+                    if (found) {
+                        if (Static) {
+                            key = box_search::key_of(0.0, (unsigned)acc.flags);
+                            bound = 0;
+                            return 0;
+                        }
+                        key = box_search::key_of(t, ff::contact_class(q, acc));
+                        bound = t;
+                    }
+                    return sink.n;
+                }
+                __device__ unsigned long long overflow_key(const State& q, const Box& box) const {
+                    Box e = box;
+                    e.flags = ff::kExhausted;
+                    if (Static) return box_search::key_of(0.0, (unsigned)ff::kExhausted);
+                    return box_search::key_of(box.lo[ff::TAU], ff::contact_class(q, e));
+                }
+            };
+
+            /// The search's answer per query: its time (rounded down for float)
+            /// and class, or max_toi and kNoContact where it found nothing.
+            template <typename T>
+            __global__ void ff_output_kernel(const int n,
+                                             const unsigned long long* const SCCD_RESTRICT keys,
+                                             const unsigned long long none,
+                                             const TC max_toi,
+                                             T* const SCCD_RESTRICT toi,
+                                             uint8_t* const SCCD_RESTRICT contact) {
+                const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+                if (i >= n) return;
+                const unsigned long long k = keys[i];
+                const bool found = k != none;
+                const TC t = found ? box_search::key_time(k) : max_toi;
+                toi[i] = sizeof(T) == sizeof(float) ? (T)__double2float_rd(t) : (T)t;
+                if (contact) contact[i] = found ? (uint8_t)box_search::key_payload(k) : ff::kNoContact;
             }
 
-            template <typename T, typename I>
-            __global__ void narrow_phase_ff_static_kernel(const size_t n,
-                                                          const I* const SCCD_RESTRICT a,
-                                                          const I* const SCCD_RESTRICT b,
-                                                          const Rows3 x,
-                                                          const size_t stride,
-                                                          const Rows4 quads,
-                                                          uint8_t* const SCCD_RESTRICT result,
-                                                          const int max_depth,
-                                                          const TC tol,
-                                                          unsigned long long* const SCCD_RESTRICT counts) {
-                const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+            __global__ void ff_static_output_kernel(const int n,
+                                                    const unsigned long long* const SCCD_RESTRICT keys,
+                                                    const unsigned long long none,
+                                                    uint8_t* const SCCD_RESTRICT result,
+                                                    unsigned long long* const SCCD_RESTRICT counts) {
+                const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
                 if (i >= n) return;
-                ff::Query q;
-                load<T, I>((const T* const*)x.r, (const T* const*)x.r, (const I* const*)quads.r, stride, a[i], b[i], q);
-                ff::prepare(q, tol, TC(0), TC(0));
-                ff::Domain queue[ff::kQueueCap];
-                ff::Domain box;
-                const ff::Intersection r = ff::find_intersection(q, max_depth, queue, box);
+                const unsigned long long k = keys[i];
+                int r = ff::kClear;
+                if (k != none) r = (box_search::key_payload(k) & ff::kRoot) ? ff::kIntersects : ff::kUndecided;
                 if (result) result[i] = (uint8_t)r;
                 if (r == ff::kIntersects) atomicAdd(&counts[0], 1ull);
                 if (r == ff::kUndecided) atomicAdd(&counts[1], 1ull);
@@ -134,9 +158,6 @@ namespace sccd {
                 b[i] = second;
             }
 
-            __global__ void write_shared_toi_f(const double* const s, float* const out) { *out = __double2float_rd(*s); }
-            __global__ void write_shared_toi_d(const double* const s, double* const out) { *out = *s; }
-
             template <typename T>
             Rows3 rows3(T** const dev) {
                 T* h[3];
@@ -152,6 +173,21 @@ namespace sccd {
             }
 
             constexpr int kBlock = 128;
+
+            /// The key no acceptance reaches: its time is \p t_max rounded up to
+            /// a key boundary, so a box starting just below \p t_max is still
+            /// searched, and its payload is 0xFF.
+            unsigned long long none_key(const double t_max) {
+                const unsigned long long k = box_search::key_of(t_max, 0xFF);
+                return box_search::key_time(k) < t_max ? k + 0x100 : k;
+            }
+
+            unsigned long long* keys_for(const int n, const unsigned long long none) {
+                auto* keys = workspace(WorkspaceSlot::BoxSearchKeys).get_as<unsigned long long>((size_t)n);
+                box_search::init_keys_kernel<<<(n + kBlock - 1) / kBlock, kBlock>>>(keys, n, none);
+                SCCD_CUDA_LAST_ERROR();
+                return keys;
+            }
 
         }  // namespace
 
@@ -176,26 +212,29 @@ namespace sccd {
                 }
                 return 0;
             }
-            double* d_shared = nullptr;
-            SCCD_CHECK_CUDA(cudaMalloc(&d_shared, sizeof(double)));
-            const double h_shared = (double)max_toi;
-            SCCD_CHECK_CUDA(cudaMemcpy(d_shared, &h_shared, sizeof(double), cudaMemcpyHostToDevice));
-
-            const int grid = (int)((noverlaps + kBlock - 1) / kBlock);
-            narrow_phase_ff_kernel<T, I><<<grid, kBlock>>>(noverlaps, aoverlap, boverlap, rows3(v0), rows3(v1),
-                                                           element_stride, rows4(quads), (TC)max_toi, d_shared, toi,
-                                                           contact, max_depth, (TC)tol, (TC)ms, toi_output);
+            const bool per_query = toi_output == ToiOutput::PerPair;
+            const int nslots = per_query ? (int)noverlaps : 1;
+            const TC t_hi = fmin((TC)max_toi, TC(1));
+            const unsigned long long none = none_key((double)max_toi);
+            FfProblem<T, I, false> p;
+            p.keys = keys_for(nslots, none);
+            p.per_query = per_query;
+            p.n = (int)noverlaps;
+            p.a = aoverlap;
+            p.b = boverlap;
+            p.p0 = rows3(v0);
+            p.p1 = rows3(v1);
+            p.stride = element_stride;
+            p.quads = rows4(quads);
+            p.tol = (TC)tol;
+            p.ms = (TC)ms;
+            p.t_hi = t_hi;
+            p.depth_limit = max_depth < ff::kMaxDepth ? max_depth : ff::kMaxDepth;
+            box_search::run(p);
+            ff_output_kernel<T><<<(nslots + kBlock - 1) / kBlock, kBlock>>>(nslots, p.keys, none, (TC)max_toi, toi,
+                                                                             per_query ? contact : nullptr);
             SCCD_CUDA_LAST_ERROR();
-            if (toi_output == ToiOutput::Earliest) {
-                if constexpr (sizeof(T) == sizeof(float)) {
-                    write_shared_toi_f<<<1, 1>>>(d_shared, (float*)toi);
-                } else {
-                    write_shared_toi_d<<<1, 1>>>(d_shared, (double*)toi);
-                }
-                SCCD_CUDA_LAST_ERROR();
-            }
             SCCD_CHECK_CUDA(cudaDeviceSynchronize());
-            SCCD_CHECK_CUDA(free_device(d_shared));
             return 0;
         }
 
@@ -212,17 +251,29 @@ namespace sccd {
                                          ptrdiff_t* const undecided) {
             if (undecided) *undecided = 0;
             if (noverlaps == 0) return 0;
-            unsigned long long* d_counts = nullptr;
-            SCCD_CHECK_CUDA(cudaMalloc(&d_counts, 2 * sizeof(unsigned long long)));
-            SCCD_CHECK_CUDA(cudaMemset(d_counts, 0, 2 * sizeof(unsigned long long)));
-            const int grid = (int)((noverlaps + kBlock - 1) / kBlock);
-            narrow_phase_ff_static_kernel<T, I><<<grid, kBlock>>>(noverlaps, aoverlap, boverlap, rows3(x),
-                                                                  element_stride, rows4(quads), result, max_depth,
-                                                                  (TC)tol, d_counts);
+            const unsigned long long none = none_key(1.0);
+            FfProblem<T, I, true> p;
+            p.keys = keys_for((int)noverlaps, none);
+            p.per_query = true;
+            p.n = (int)noverlaps;
+            p.a = aoverlap;
+            p.b = boverlap;
+            p.p0 = rows3(x);
+            p.p1 = p.p0;
+            p.stride = element_stride;
+            p.quads = rows4(quads);
+            p.tol = (TC)tol;
+            p.ms = TC(0);
+            p.t_hi = TC(0);
+            p.depth_limit = max_depth < ff::kMaxDepth ? max_depth : ff::kMaxDepth;
+            box_search::run(p);
+            unsigned long long* const d_counts = workspace(WorkspaceSlot::Scratch).get_as<unsigned long long>(2);
+            SCCD_CHECK_CUDA(cudaMemsetAsync(d_counts, 0, 2 * sizeof(unsigned long long)));
+            ff_static_output_kernel<<<(int)((noverlaps + kBlock - 1) / kBlock), kBlock>>>((int)noverlaps, p.keys, none, result,
+                                                                                         d_counts);
             SCCD_CUDA_LAST_ERROR();
             unsigned long long h[2] = {0, 0};
             SCCD_CHECK_CUDA(cudaMemcpy(h, d_counts, sizeof(h), cudaMemcpyDeviceToHost));
-            SCCD_CHECK_CUDA(free_device(d_counts));
             if (undecided) *undecided = (ptrdiff_t)h[1];
             return (ptrdiff_t)h[0];
         }
@@ -240,6 +291,9 @@ namespace sccd {
             typed_contacts_kernel<I><<<grid, kBlock>>>(n, a, b, contact, rows4(quads), rows4(face_edges), kind);
             SCCD_CUDA_LAST_ERROR();
         }
+
+        // The face-face search's queue, for release_cached_memory (sccd_broadphase.cu).
+        void release_ff_box_queue() { box_search::persistent_queue<ff::Domain>().release(); }
 
     }  // namespace device
 }  // namespace sccd

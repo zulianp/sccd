@@ -667,23 +667,40 @@ namespace sccd {
         /// Outcome of one split.
         enum Step : int { kContinue = 0, kFull = 1 };
 
+        /// Where split_box puts the sub-boxes it keeps. The host's searches hold
+        /// a query's boxes in a heap (by time) or a stack (static); the device's
+        /// take the children of one split and share them out (sccd_narrowphase_ff.cu).
+        struct HeapSink {
+            Domain* q;
+            int& n;
+            SCCD_FF_HD bool full() const { return n >= kQueueCap; }
+            SCCD_FF_HD TC earliest() const { return n > 0 ? q[0].lo[TAU] : TC(DBL_MAX); }
+            SCCD_FF_HD void push(const Domain& b) { heap_push(q, n, b); }
+        };
+
+        struct StackSink {
+            Domain* q;
+            int& n;
+            SCCD_FF_HD bool full() const { return n >= kQueueCap; }
+            SCCD_FF_HD TC earliest() const { return TC(DBL_MAX); }
+            SCCD_FF_HD void push(const Domain& b) { q[n++] = b; }
+        };
+
         /**
          * \brief Split \p box, accept the sub-boxes that qualify (lowering \p t to
          * their earliest time and recording the box in \p accepted), queue the
          * others.
          *
-         * Static: the queue is a stack and the first acceptance ends the search
-         * (returned through \p t = 0 and \p accepted). Returns kFull when the
-         * queue could not take a sub-box; then \p t and \p accepted hold what to
-         * report.
+         * Static: the first acceptance ends the search (returned through \p t =
+         * 0 and \p accepted). Returns kFull when \p sink could not take a
+         * sub-box; then \p t and \p accepted hold what to report.
          */
-        template <bool Static>
+        template <bool Static, class Sink>
         SCCD_FF_HD inline Step split_box(const Query& q,
                                          const Domain& box,
                                          const int depth_limit,
                                          TC& t,
-                                         Domain* const queue,
-                                         int& n,
+                                         Sink& sink,
                                          Domain& accepted,
                                          bool& found) {
             const int axis = split_axis<Static>(q, box);
@@ -803,12 +820,12 @@ namespace sccd {
                     continue;
                 }
 
-                if (n >= kQueueCap) {
+                if (sink.full()) {
                     // Every box queued, and this one, is unresolved; the time
                     // search visits them by their start, so the earliest start
                     // among them is no later than any contact they hold.
                     TC first = tt_min;
-                    if (!Static && n > 0) first = fmin(first, queue[0].lo[TAU]);
+                    if (!Static) first = fmin(first, sink.earliest());
                     if (Static || first < t) {
                         t = first;
                         accepted = sub;
@@ -817,11 +834,7 @@ namespace sccd {
                     }
                     return kFull;
                 }
-                if (Static) {
-                    queue[n++] = sub;
-                } else {
-                    heap_push(queue, n, sub);
-                }
+                sink.push(sub);
             }
             return kContinue;
         }
@@ -872,7 +885,8 @@ namespace sccd {
                 }
                 Domain box = heap_pop(queue, n);
                 box.hi[TAU] = fmin(box.hi[TAU], t);
-                if (split_box<false>(q, box, depth_limit, t, queue, n, box_out, found) == kFull) break;
+                HeapSink sink{queue, n};
+                if (split_box<false>(q, box, depth_limit, t, sink, box_out, found) == kFull) break;
             }
             return found;
         }
@@ -896,7 +910,8 @@ namespace sccd {
             while (n > 0) {
                 if (splits++ >= kMaxBoxes) return kUndecided;
                 const Domain box = queue[--n];
-                if (split_box<true>(q, box, depth_limit, t, queue, n, box_out, found) == kFull) {
+                StackSink sink{queue, n};
+                if (split_box<true>(q, box, depth_limit, t, sink, box_out, found) == kFull) {
                     return (found && (box_out.flags & kRoot)) ? kIntersects : kUndecided;
                 }
             }

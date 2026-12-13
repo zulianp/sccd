@@ -1,7 +1,9 @@
 #include "sccd_narrowphase_vq.cuh"
 
 #include "sccd_cuda_base.cuh"
+#include "sccd_device_box_search.cuh"
 #include "sccd_device_free.cuh"
+#include "sccd_device_workspace.cuh"
 #include "sccd_tolerance.hpp"
 
 #include <cfloat>
@@ -24,72 +26,15 @@ namespace sccd {
             constexpr int kSplits = 2;
             constexpr int kSamples = kSplits + 2;
 
-            // Per-thread stack, sized so that overflow cannot happen.
-            //
-            // Each pop pushes at most kSplits + 1 children, so the stack grows by
-            // at most kSplits per level and a depth-D search needs 1 + kSplits * D
-            // entries. The cap and the depth limit are therefore tied together:
-            // kMaxDeviceDepth below is derived from this number, not chosen.
-            //
-            // Sizing this by intuition instead cost accuracy, and it is worth
-            // being exact about what it did and did not cost.
-            //
-            // The host averages about 1.2 boxes live per query when a shared time
-            // of impact is pruning and about 11 when it is not, so 32 looked
-            // ample. It was not. Overflow accepts, and accepting is safe under
-            // any circumstances: the reported time is the box's t lower bound,
-            // which is at or before any root inside it. So a small cap cannot
-            // miss a collision -- conservativeness here is structural and a cap
-            // does not touch it.
-            //
-            // What it does is accept boxes that hold no root, which is a false
-            // positive, and report a time earlier than the true one. Both are on
-            // the acceptable side of the asymmetry, so this was an accuracy
-            // regression rather than a correctness one: the answer was 1.13e-3
-            // before the true value where the triangle path manages 3.0e-7, which
-            // costs a solver step size and never a contact. Raising the cap walked
-            // it back exactly:
-            //
-            //     cap  32 -> 0.6655369599
-            //     cap 128 -> 0.6666666238   (the host's answer)
-            //     cap 512 -> 0.6666666238
-            //
-            // ## Why this array is large, and why that is free
-            //
-            // 257 entries is a 14.7 KB per-thread stack frame, which looks
-            // alarming and measures as nothing. Only the first few entries are
-            // ever touched -- the rest is address space, not traffic -- and on
-            // GH200, 400k queries at depth 69:
-            //
-            //     cap   frame     registers  spill      PerPair    Earliest
-            //     140   8128 B    255        112/216    7.589 ms   0.904 ms
-            //     257  14688 B    255        112/216    7.441 ms   0.893 ms
-            //     513  29024 B    255        112/216    7.355 ms   0.922 ms
-            //
-            // The register count and the spill are the inclusion function's
-            // working set -- 30 coordinates, two Frames, eight corner triples --
-            // and do not move with this array at all: they are 255 and 112/216
-            // from cap 4 to cap 513.
-            //
-            // What the cap does change is the depth limit derived from it, and
-            // that is worth a great deal: at a matched depth the array size is
-            // invisible (cap 140 and cap 32 both run 3.7 ms at depth 15, to the
-            // same answer), while cap 32's implied depth of 15 costs 5.5e-5 of
-            // mean accuracy and cap 8's implied depth of 3 collapses the shared
-            // minimum to zero.
-            //
-            // So the cap buys search depth and headroom costs nothing. It is
-            // sized for depth 128 rather than for the default 69, which is what
-            // lets a caller raise SCCD_MAX_DEPTH and actually get it.
-#ifndef SCCD_VQ_MAX_DEPTH
-#define SCCD_VQ_MAX_DEPTH 128
-#endif
-            constexpr int kStackCap = 1 + kSplits * SCCD_VQ_MAX_DEPTH;
+            // The search runs on box_search (sccd_device_box_search.cuh), the
+            // triangle narrow phase's scheme: one thread per query to start, its
+            // boxes shared out through a block stack and a global queue. It used
+            // to run each query to the end in one thread with a 257-box stack in
+            // local memory, which made every launch wait on its heaviest query.
+            // The depth limit is the caller's max_depth, no longer clamped to
+            // what that stack held (SCCD_VQ_MAX_DEPTH).
 
-            // The deepest search this stack can hold without overflowing.
-            constexpr int kMaxDeviceDepth = (kStackCap - 1) / kSplits;
-
-            struct Domain {
+            struct VqBox {
                 TC tlo, thi, ulo, uhi, vlo, vhi;
                 int depth;
             };
@@ -284,7 +229,7 @@ namespace sccd {
             // The Gauss-Newton splitters, ported from the host so the two explore
             // the same tree rather than merely the same answer.
             template <int SplitDim>
-            static inline __device__ void axis_splitters(const Domain& box,
+            static inline __device__ void axis_splitters(const VqBox& box,
                                                          const TC sv[3],
                                                          const TC s[4][3],
                                                          const TC ev[3],
@@ -344,251 +289,233 @@ namespace sccd {
                 }
             }
 
-            // Conservative atomic minimum on the shared time of impact. CUDA has no
-            // atomicMin for double, so this is the usual compare-and-swap loop.
-            static inline __device__ double atomic_min_double(double* addr, const double value) {
-                unsigned long long int* as_ull = (unsigned long long int*)addr;
-                unsigned long long int old = *as_ull;
-                unsigned long long int assumed;
-                do {
-                    const double current = __longlong_as_double(old);
-                    if (current <= value) return current;
-                    assumed = old;
-                    old = atomicCAS(as_ull, assumed, __double_as_longlong(value));
-                } while (assumed != old);
-                return __longlong_as_double(old);
-            }
-
-            // ----------------------------------------------------------------
-            // One thread per query.
-            // ----------------------------------------------------------------
-            template <typename T, typename I>
-            __global__ void narrow_phase_vq_kernel(const size_t noverlaps,
-                                                   const I* const SCCD_RESTRICT voverlap,
-                                                   const I* const SCCD_RESTRICT qoverlap,
-                                                   T* const SCCD_RESTRICT v0x,
-                                                   T* const SCCD_RESTRICT v0y,
-                                                   T* const SCCD_RESTRICT v0z,
-                                                   T* const SCCD_RESTRICT v1x,
-                                                   T* const SCCD_RESTRICT v1y,
-                                                   T* const SCCD_RESTRICT v1z,
-                                                   const size_t element_stride,
-                                                   const I* const SCCD_RESTRICT q0,
-                                                   const I* const SCCD_RESTRICT q1,
-                                                   const I* const SCCD_RESTRICT q2,
-                                                   const I* const SCCD_RESTRICT q3,
-                                                   const TC max_toi,
-                                                   double* const SCCD_RESTRICT shared_toi,
-                                                   T* const SCCD_RESTRICT toi,
-                                                   const int max_depth,
-                                                   const TC tol,
-                                                   const ToiOutput toi_output) {
-                const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-                if (i >= noverlaps) return;
-
-                const I vi = voverlap[i];
-                const I qi = qoverlap[i];
-                const I n[4] = {q0[qi * element_stride], q1[qi * element_stride],
-                                q2[qi * element_stride], q3[qi * element_stride]};
-
-                // Widening float storage to double on load is exact.
-                const TC sv[3] = {(TC)v0x[vi], (TC)v0y[vi], (TC)v0z[vi]};
-                const TC ev[3] = {(TC)v1x[vi], (TC)v1y[vi], (TC)v1z[vi]};
+            /// One query's data: the vertex and the quad at both ends of the step,
+            /// and what prepare() derives.
+            struct VqState {
+                TC sv[3], ev[3];
                 TC s[4][3], e[4][3];
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    s[k][0] = (TC)v0x[n[k]];
-                    s[k][1] = (TC)v0y[n[k]];
-                    s[k][2] = (TC)v0z[n[k]];
-                    e[k][0] = (TC)v1x[n[k]];
-                    e[k][1] = (TC)v1y[n[k]];
-                    e[k][2] = (TC)v1z[n[k]];
-                }
-
-                // The search window comes first: prepare() scales the split-axis
-                // choice by the codomain widths over [0, t_upper], so it needs to
-                // know what the shared time of impact has already pruned away.
-                TC t = (toi_output == ToiOutput::Earliest) ? *shared_toi : (TC)max_toi;
-                if (t > (TC)max_toi) t = (TC)max_toi;
-                const TC t_upper = fmin(t, TC(1));
-
                 TC tols[3], widths[3], err[3];
-                prepare(tol, t_upper, sv, s, ev, e, tols, widths, err);
+            };
 
-                // Clamp to what the stack can hold. Going deeper than this could
-                // only end in an overflow, and an overflow accepts, so the clamp
-                // costs nothing a deeper search would have gained -- it just makes
-                // the limit explicit and keeps the reported time of impact a
-                // property of the depth rather than of an array size.
-                const int depth_limit = max_depth < kMaxDeviceDepth ? max_depth : kMaxDeviceDepth;
+            /**
+             * \brief Split \p box (clipped to \p t) into kSplits + 1 sub-boxes along
+             * its widest axis at the Gauss-Newton splitters, as the host does.
+             * Accepted sub-boxes lower \p t to their earliest time; the others are
+             * returned in \p kids. Returns how many.
+             */
+            static inline __device__ int vq_split(const VqState& st,
+                                                  const VqBox& box,
+                                                  const TC tol,
+                                                  const int depth_limit,
+                                                  TC& t,
+                                                  bool& found,
+                                                  VqBox kids[kSplits + 1]) {
+                const TC(&sv)[3] = st.sv;
+                const TC(&ev)[3] = st.ev;
+                const TC(&s)[4][3] = st.s;
+                const TC(&e)[4][3] = st.e;
+                int nk = 0;
 
-                Domain stack[kStackCap];
-                int top = 0;
-                stack[top++] = Domain{TC(0), t_upper, TC(0), TC(1), TC(0), TC(1), 0};
+                // Widest axis in the codomain metric. The comparison order is
+                // Box::widest_dimension's, ties included: t wins a tie with u,
+                // and u wins a tie with v.
+                const TC dt = (box.thi - box.tlo) * st.widths[0];
+                const TC du = (box.uhi - box.ulo) * st.widths[1];
+                const TC dv = (box.vhi - box.vlo) * st.widths[2];
+                // Which of t, u, v to split -- not a spatial dimension.
+                const int split_axis = (du > dt && du >= dv) ? 1 : ((dv > dt && dv > du) ? 2 : 0);
 
-                bool found = false;
+                TC splitters[kSplits];
+                if (split_axis == 0) {
+                    axis_splitters<0>(box, sv, s, ev, e, splitters);
+                } else if (split_axis == 1) {
+                    axis_splitters<1>(box, sv, s, ev, e, splitters);
+                } else {
+                    axis_splitters<2>(box, sv, s, ev, e, splitters);
+                }
 
-                while (top > 0) {
-                    Domain box = stack[--top];
+                const TC lo = (split_axis == 0) ? box.tlo : (split_axis == 1 ? box.ulo : box.vlo);
+                const TC hi = (split_axis == 0) ? box.thi : (split_axis == 1 ? box.uhi : box.vhi);
+                TC samples[kSamples];
+                samples[0] = lo;
+                samples[kSamples - 1] = hi;
+#pragma unroll
+                for (int k = 0; k < kSplits; ++k) samples[k + 1] = splitters[k];
 
-                    if (box.tlo >= t) continue;
-                    box.thi = fmin(box.thi, t);
+                // The t-cutoff is re-read for each sub-box, because it tightens
+                // whenever one accepts.
+                TC plane_a[4][3];
+                bool have_a = false;
 
-                    // Widest axis in the codomain metric. The comparison order is
-                    // Box::widest_dimension's, ties included: t wins a tie with u,
-                    // and u wins a tie with v. Getting this subtly different would
-                    // make the device explore a different tree from the host for no
-                    // reason, which is exactly what makes a divergence hard to read.
-                    const TC dt = (box.thi - box.tlo) * widths[0];
-                    const TC du = (box.uhi - box.ulo) * widths[1];
-                    const TC dv = (box.vhi - box.vlo) * widths[2];
-                    // Which of t, u, v to split -- not a spatial dimension.
-                    const int split_axis = (du > dt && du >= dv) ? 1 : ((dv > dt && dv > du) ? 2 : 0);
+                for (int k = 0; k < kSplits + 1; ++k) {
+                    const TC smin = samples[k];
+                    const TC smax = samples[k + 1];
+                    const TC tt_min = (split_axis == 0) ? smin : box.tlo;
+                    if (tt_min >= t) {
+                        have_a = false;
+                        continue;
+                    }
 
-                    TC splitters[kSplits];
+                    // The four corners on each of the two bounding planes.
+                    TC plane_b[4][3];
+                    const TC a_lo = (split_axis == 0) ? box.ulo : box.tlo;
+                    const TC a_hi = (split_axis == 0) ? box.uhi : box.thi;
+                    const TC b_lo = (split_axis == 2) ? box.ulo : box.vlo;
+                    const TC b_hi = (split_axis == 2) ? box.uhi : box.vhi;
+
+                    for (int pass = 0; pass < 2; ++pass) {
+                        if (pass == 0 && have_a) continue;
+                        const TC sample = (pass == 0) ? smin : smax;
+                        TC(*dst)[3] = (pass == 0) ? plane_a : plane_b;
+
+                        if (split_axis == 0) {
+                            Frame f;
+                            frame_at(sv, s, ev, e, sample, f);
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                eval_frame(f, (c & 1) ? a_hi : a_lo, (c & 2) ? b_hi : b_lo, dst[c]);
+                            }
+                        } else {
+                            Frame flo, fhi;
+                            frame_at(sv, s, ev, e, box.tlo, flo);
+                            frame_at(sv, s, ev, e, box.thi, fhi);
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                const Frame& f = (c & 1) ? fhi : flo;
+                                const TC other = (c & 2) ? b_hi : b_lo;
+                                const TC uu = (split_axis == 1) ? sample : other;
+                                const TC vv = (split_axis == 1) ? other : sample;
+                                eval_frame(f, uu, vv, dst[c]);
+                            }
+                        }
+                    }
+                    have_a = true;
+
+                    TC fmin_[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
+                    TC fmax_[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int d = 0; d < 3; ++d) {
+                            fmin_[d] = fmin(fmin_[d], fmin(plane_a[c][d], plane_b[c][d]));
+                            fmax_[d] = fmax(fmax_[d], fmax(plane_a[c][d], plane_b[c][d]));
+                        }
+                    }
+
+                    bool accepted = false;
+                    const bool may_contain = codomain_acceptance(fmin_, fmax_, tol, st.tols, st.err, accepted);
+
+                    // Carry this sub-box's upper face forward as the next
+                    // sub-box's lower face.
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int d = 0; d < 3; ++d) plane_a[c][d] = plane_b[c][d];
+                    }
+
+                    if (!may_contain) continue;
+
+                    // TightInclusion's no_zero_toi policy, as on the host: a
+                    // contact reported at exactly t == 0 stalls a solver.
+                    accepted = accepted && (tt_min > TC(0));
+
+                    VqBox sub = box;
                     if (split_axis == 0) {
-                        axis_splitters<0>(box, sv, s, ev, e, splitters);
+                        sub.tlo = smin;
+                        sub.thi = smax;
                     } else if (split_axis == 1) {
-                        axis_splitters<1>(box, sv, s, ev, e, splitters);
+                        sub.ulo = smin;
+                        sub.uhi = smax;
                     } else {
-                        axis_splitters<2>(box, sv, s, ev, e, splitters);
+                        sub.vlo = smin;
+                        sub.vhi = smax;
                     }
+                    sub.depth = box.depth + 1;
 
-                    const TC lo = (split_axis == 0) ? box.tlo : (split_axis == 1 ? box.ulo : box.vlo);
-                    const TC hi = (split_axis == 0) ? box.thi : (split_axis == 1 ? box.uhi : box.vhi);
-                    TC samples[kSamples];
-                    samples[0] = lo;
-                    samples[kSamples - 1] = hi;
-#pragma unroll
-                    for (int k = 0; k < kSplits; ++k) samples[k + 1] = splitters[k];
-
-                    // Sub-boxes in order; the caller's stack is LIFO, so pushing in
-                    // reverse would visit the earliest t last. The t-cutoff below
-                    // is re-read each iteration, exactly as on the host, because it
-                    // tightens whenever a sub-box accepts.
-                    TC plane_a[4][3];
-                    bool have_a = false;
-
-                    for (int k = 0; k < kSplits + 1; ++k) {
-                        const TC smin = samples[k];
-                        const TC smax = samples[k + 1];
-                        const TC tt_min = (split_axis == 0) ? smin : box.tlo;
-                        if (tt_min >= t) { have_a = false; continue; }
-
-                        // The four corners on each of the two bounding planes.
-                        TC plane_b[4][3];
-                        const TC a_lo = (split_axis == 0) ? box.ulo : box.tlo;
-                        const TC a_hi = (split_axis == 0) ? box.uhi : box.thi;
-                        const TC b_lo = (split_axis == 2) ? box.ulo : box.vlo;
-                        const TC b_hi = (split_axis == 2) ? box.uhi : box.vhi;
-
-                        for (int pass = 0; pass < 2; ++pass) {
-                            if (pass == 0 && have_a) continue;
-                            const TC sample = (pass == 0) ? smin : smax;
-                            TC (*dst)[3] = (pass == 0) ? plane_a : plane_b;
-
-                            if (split_axis == 0) {
-                                Frame f;
-                                frame_at(sv, s, ev, e, sample, f);
-#pragma unroll
-                                for (int c = 0; c < 4; ++c) {
-                                    eval_frame(f, (c & 1) ? a_hi : a_lo, (c & 2) ? b_hi : b_lo, dst[c]);
-                                }
-                            } else {
-                                Frame flo, fhi;
-                                frame_at(sv, s, ev, e, box.tlo, flo);
-                                frame_at(sv, s, ev, e, box.thi, fhi);
-#pragma unroll
-                                for (int c = 0; c < 4; ++c) {
-                                    const Frame& f = (c & 1) ? fhi : flo;
-                                    const TC other = (c & 2) ? b_hi : b_lo;
-                                    const TC uu = (split_axis == 1) ? sample : other;
-                                    const TC vv = (split_axis == 1) ? other : sample;
-                                    eval_frame(f, uu, vv, dst[c]);
-                                }
-                            }
+                    // Exhaustion accepts. Dropping a box that may contain a
+                    // root is the one way this algorithm loses a collision.
+                    if (accepted || sub.depth > depth_limit) {
+                        if (sub.tlo < t) {
+                            t = sub.tlo;
+                            found = true;
                         }
-                        have_a = true;
-
-                        TC fmin_[3] = {DBL_MAX, DBL_MAX, DBL_MAX};
-                        TC fmax_[3] = {-DBL_MAX, -DBL_MAX, -DBL_MAX};
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-#pragma unroll
-                            for (int d = 0; d < 3; ++d) {
-                                fmin_[d] = fmin(fmin_[d], fmin(plane_a[c][d], plane_b[c][d]));
-                                fmax_[d] = fmax(fmax_[d], fmax(plane_a[c][d], plane_b[c][d]));
-                            }
-                        }
-
-                        bool accepted = false;
-                        const bool may_contain =
-                            codomain_acceptance(fmin_, fmax_, tol, tols, err, accepted);
-
-                        // Carry this sub-box's upper face forward as the next
-                        // sub-box's lower face.
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-#pragma unroll
-                            for (int d = 0; d < 3; ++d) plane_a[c][d] = plane_b[c][d];
-                        }
-
-                        if (!may_contain) continue;
-
-                        // TightInclusion's no_zero_toi policy, as on the host: a
-                        // contact reported at exactly t == 0 stalls a solver.
-                        accepted = accepted && (tt_min > TC(0));
-
-                        Domain sub = box;
-                        if (split_axis == 0) { sub.tlo = smin; sub.thi = smax; }
-                        else if (split_axis == 1) { sub.ulo = smin; sub.uhi = smax; }
-                        else { sub.vlo = smin; sub.vhi = smax; }
-                        sub.depth = box.depth + 1;
-
-                        // Exhaustion accepts. Dropping a box that may contain a
-                        // root is the one way this algorithm loses a collision.
-                        //
-                        // The stack test is unreachable given the depth clamp above
-                        // -- that is the point of tying the two together -- and it
-                        // stays as the guard that makes the invariant hold even if
-                        // someone changes kSplits without redoing the arithmetic.
-                        const bool exhausted = (sub.depth > depth_limit) || (top >= kStackCap);
-                        if (accepted || exhausted) {
-                            if (sub.tlo < t) {
-                                t = sub.tlo;
-                                found = true;
-                            }
-                            continue;
-                        }
-
-                        stack[top++] = sub;
+                        continue;
                     }
+                    kids[nk++] = sub;
                 }
-
-                if (found) {
-                    if (toi_output == ToiOutput::Earliest) {
-                        // The prior value is not needed: the shared minimum is
-                        // read once after the block finishes.
-                        atomic_min_double(shared_toi, (double)t);
-                    } else {
-                        // Narrow toward negative infinity: an earlier time of impact
-                        // is safe, a later one is the failure this exists to prevent.
-                        toi[i] = sizeof(T) == sizeof(float) ? (T)__double2float_rd(t) : (T)t;
-                    }
-                } else if (toi_output == ToiOutput::PerPair) {
-                    toi[i] = sizeof(T) == sizeof(float) ? (T)__double2float_rd((double)max_toi)
-                                                        : (T)max_toi;
-                }
+                return nk;
             }
 
-            __global__ void write_shared_toi_kernel(const double* const shared_toi,
-                                                    float* const out) {
-                if (threadIdx.x == 0 && blockIdx.x == 0) *out = __double2float_rd(*shared_toi);
-            }
+            /// The vertex-quad search as a box_search problem.
+            template <typename T, typename I>
+            struct VqProblem {
+                using Box = VqBox;
+                using State = VqState;
 
-            __global__ void write_shared_toi_kernel_d(const double* const shared_toi,
-                                                      double* const out) {
-                if (threadIdx.x == 0 && blockIdx.x == 0) *out = *shared_toi;
+                unsigned long long* keys;
+                bool per_query;
+                int n;
+                const I* voverlap;
+                const I* qoverlap;
+                const T* x0[3];
+                const T* x1[3];
+                size_t stride;
+                const I* q[4];
+                TC tol, t_hi;
+                int depth_limit;
+
+                __device__ void load(const int i, State& st) const {
+                    const I vi = voverlap[i];
+                    const I qi = qoverlap[i];
+#pragma unroll
+                    for (int d = 0; d < 3; ++d) {
+                        // Widening float storage to double on load is exact.
+                        st.sv[d] = (TC)x0[d][vi];
+                        st.ev[d] = (TC)x1[d][vi];
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const I nk = q[k][qi * stride];
+#pragma unroll
+                        for (int d = 0; d < 3; ++d) {
+                            st.s[k][d] = (TC)x0[d][nk];
+                            st.e[k][d] = (TC)x1[d][nk];
+                        }
+                    }
+                    prepare(tol, t_hi, st.sv, st.s, st.ev, st.e, st.tols, st.widths, st.err);
+                }
+                __device__ Box root(const State&) const { return VqBox{TC(0), t_hi, TC(0), TC(1), TC(0), TC(1), 0}; }
+                __device__ double start(const Box& b) const { return b.tlo; }
+                __device__ void clip(Box& b, const double bound) const { b.thi = fmin(b.thi, bound); }
+                __device__ int split(const State& st, const Box& b, double& bound, Box kids[box_search::kMaxKids],
+                                     unsigned long long& key) const {
+                    TC t = bound;
+                    bool found = false;
+                    const int nk = vq_split(st, b, tol, depth_limit, t, found, kids);
+                    if (found) {
+                        key = box_search::key_of(t, 0);
+                        bound = t;
+                    }
+                    return nk;
+                }
+                __device__ unsigned long long overflow_key(const State&, const Box& b) const {
+                    return box_search::key_of(b.tlo, 0);
+                }
+            };
+
+            template <typename T>
+            __global__ void vq_output_kernel(const int n,
+                                             const unsigned long long* const SCCD_RESTRICT keys,
+                                             const unsigned long long none,
+                                             const TC max_toi,
+                                             T* const SCCD_RESTRICT toi) {
+                const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+                if (i >= n) return;
+                const unsigned long long k = keys[i];
+                // Narrow toward negative infinity: an earlier time of impact is
+                // safe, a later one is the failure this exists to prevent.
+                const TC t = k != none ? box_search::key_time(k) : max_toi;
+                toi[i] = sizeof(T) == sizeof(float) ? (T)__double2float_rd(t) : (T)t;
             }
 
         }  // namespace
@@ -613,41 +540,11 @@ namespace sccd {
                 return 0;
             }
 
-            double* d_shared = nullptr;
-            SCCD_CHECK_CUDA(cudaMalloc(&d_shared, sizeof(double)));
-            const double h_shared = (double)max_toi;
-            SCCD_CHECK_CUDA(cudaMemcpy(d_shared, &h_shared, sizeof(double), cudaMemcpyHostToDevice));
-
-            // A depth the device cannot reach must not pass unremarked. The
-            // clamp itself is safe -- exhaustion accepts at the box's t lower
-            // bound, so a shallower search reports an earlier time of impact and
-            // never a later one -- but it is an accuracy divergence from the
-            // host, which honours whatever depth it is given, and a silent one
-            // is the kind nobody finds. SCCD_VQ_MAX_DEPTH sizes the stack, and
-            // the measurements above say raising it is free.
-            if (max_depth > kMaxDeviceDepth) {
-                static bool warned = false;
-                if (!warned) {
-                    warned = true;
-                    std::fprintf(stderr,
-                                 "SCCD: device vertex-quad narrow phase clamps max_depth %d to %d "
-                                 "(the compiled stack holds %d boxes). The reported time of impact "
-                                 "will be earlier than the host's, never later. Rebuild with "
-                                 "-DSCCD_VQ_MAX_DEPTH=%d to match.\n",
-                                 max_depth, kMaxDeviceDepth, kStackCap, max_depth);
-                }
-            }
-
-            const int block = 128;
-            const int grid = (int)((noverlaps + block - 1) / block);
-
             // v0, v1 and quads are *device* arrays of device pointers -- the same
             // convention narrow_phase_vf and narrow_phase_ee take, and what the
-            // CCD integration hands all three. The kernel wants the rows as
-            // separate arguments, so the pointers have to be brought back to the
-            // host first: indexing v0[0] here would dereference device memory on
-            // the host, which faults. It had gone unnoticed because no test
-            // reached this entry point and the quad device path is new.
+            // CCD integration hands all three. The rows are brought back to the
+            // host to be passed by value: indexing v0[0] here would dereference
+            // device memory on the host.
             T* h_v0[3];
             T* h_v1[3];
             I* h_quads[4];
@@ -655,34 +552,41 @@ namespace sccd {
             SCCD_CHECK_CUDA(cudaMemcpy(h_v1, v1, sizeof(T*) * 3, cudaMemcpyDeviceToHost));
             SCCD_CHECK_CUDA(cudaMemcpy(h_quads, quads, sizeof(I*) * 4, cudaMemcpyDeviceToHost));
 
-            narrow_phase_vq_kernel<T, I><<<grid, block>>>(noverlaps,
-                                                          voverlap,
-                                                          qoverlap,
-                                                          h_v0[0], h_v0[1], h_v0[2],
-                                                          h_v1[0], h_v1[1], h_v1[2],
-                                                          element_stride,
-                                                          h_quads[0], h_quads[1], h_quads[2], h_quads[3],
-                                                          (TC)max_toi,
-                                                          d_shared,
-                                                          toi,
-                                                          max_depth,
-                                                          (TC)tol,
-                                                          toi_output);
+            const bool per_query = toi_output == ToiOutput::PerPair;
+            const int nslots = per_query ? (int)noverlaps : 1;
+            const int block = 128;
+            // The key no acceptance reaches (its time max_toi rounded up to a key
+            // boundary, so a box starting just below max_toi is still searched).
+            unsigned long long none = box_search::key_of((double)max_toi, 0xFF);
+            if (box_search::key_time(none) < (double)max_toi) none += 0x100;
+
+            VqProblem<T, I> p;
+            p.keys = workspace(WorkspaceSlot::BoxSearchKeys).get_as<unsigned long long>((size_t)nslots);
+            box_search::init_keys_kernel<<<(nslots + block - 1) / block, block>>>(p.keys, nslots, none);
             SCCD_CUDA_LAST_ERROR();
-
-            if (toi_output == ToiOutput::Earliest) {
-                if constexpr (sizeof(T) == sizeof(float)) {
-                    write_shared_toi_kernel<<<1, 1>>>(d_shared, (float*)toi);
-                } else {
-                    write_shared_toi_kernel_d<<<1, 1>>>(d_shared, (double*)toi);
-                }
-                SCCD_CUDA_LAST_ERROR();
+            p.per_query = per_query;
+            p.n = (int)noverlaps;
+            p.voverlap = voverlap;
+            p.qoverlap = qoverlap;
+            for (int d = 0; d < 3; ++d) {
+                p.x0[d] = h_v0[d];
+                p.x1[d] = h_v1[d];
             }
+            p.stride = element_stride;
+            for (int k = 0; k < 4; ++k) p.q[k] = h_quads[k];
+            p.tol = (TC)tol;
+            p.t_hi = fmin((TC)max_toi, TC(1));
+            p.depth_limit = max_depth;
+            box_search::run(p);
 
+            vq_output_kernel<T><<<(nslots + block - 1) / block, block>>>(nslots, p.keys, none, (TC)max_toi, toi);
+            SCCD_CUDA_LAST_ERROR();
             SCCD_CHECK_CUDA(cudaDeviceSynchronize());
-            SCCD_CHECK_CUDA(free_device(d_shared));
             return 0;
         }
+
+        // The vertex-quad search's queue, for release_cached_memory (sccd_broadphase.cu).
+        void release_vq_box_queue() { box_search::persistent_queue<VqBox>().release(); }
 
     }  // namespace device
 }  // namespace sccd

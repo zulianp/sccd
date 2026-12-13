@@ -52,7 +52,7 @@ made by your own code.
 
 | Variable | Type | Default | Effect |
 |---|---|---|---|
-| `SCCD_MAX_DEPTH` | int | `69` | Maximum subdivision depth. At the cap a box is **accepted** at its `t` lower bound, never dropped — that is what keeps a depth limit from costing a collision. The device vertex-quad kernel holds a stack for depth 128 (`-DSCCD_VQ_MAX_DEPTH`) and reports on stderr if asked for more. |
+| `SCCD_MAX_DEPTH` | int | `69` | Maximum subdivision depth. At the cap a box is **accepted** at its `t` lower bound, never dropped — that is what keeps a depth limit from costing a collision. |
 | `SCCD_TOL` | float | `3e-8` | Codomain tolerance for the acceptance test. |
 | `SCCD_REFINE` | int | `0` | Newton polish on an accepted vertex-face box: if it converges to an earlier time inside the box, that time is reported instead. Vertex-face only — the edge-edge and vertex-quad searches have no polish step and ignore it. |
 
@@ -71,10 +71,19 @@ limit, when reached, ends the search with an early time, never a late one.
 | Macro | Default | Effect |
 |---|---|---|
 | `SCCD_FF_MAX_DEPTH` | `128` | Depth at which a box is accepted at its earliest time. |
-| `SCCD_FF_QUEUE_CAP` | `512` | Boxes the best-first queue holds; per thread on the device, 88 bytes each. |
-| `SCCD_FF_MAX_BOXES` | `16384` | Boxes one query may split. |
+| `SCCD_FF_QUEUE_CAP` | `512` | Boxes the host's best-first queue holds. |
+| `SCCD_FF_MAX_BOXES` | `16384` | Boxes one query may split on the host. The device queue grows instead (below). |
 | `SCCD_FF_TAU_BIAS` | `0.25` | Time is split first while its scaled width is at least this share of the widest parameter's. |
 | `SCCD_FF_WITNESS_RATIO` | `0.5` | A witness point (within `ms`) must also have closed its distance at the start of the step to this share of it. Faces that start within `ms` then report when they have closed in, not 0, and faces parting report nothing. |
+
+The device vertex-quad and face-face searches (`sccd_device_box_search.cuh`)
+take three more:
+
+| Macro | Default | Effect |
+|---|---|---|
+| `SCCD_BOX_SHARED_CAP` | `64` | Boxes in a block's shared stack. |
+| `SCCD_BOX_THREADS_PER_BLOCK` | `128` | Threads per block. |
+| `SCCD_BOX_MAX_RETRY_ROUNDS` | `32` | Launches with a grown queue before the last, which accepts a box that finds the queue full at its earliest time. |
 
 ## CUDA tuning
 

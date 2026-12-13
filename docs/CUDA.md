@@ -297,7 +297,15 @@ Quads are handled on the device as well as triangles; `QUADSHELL4` meshes
 dispatch to the vertex-quad kernel automatically, and `find_face_face_impacts`
 and `count_face_face_intersections` run there too.
 
-The face-face kernel runs one thread per candidate, with its search queue in
-local memory: `SCCD_FF_QUEUE_CAP` boxes of 88 bytes, 45 KB a thread at the
-default 512. A query that fills its queue stops with an early time, never a
-late one (see [`ENVIRONMENT.md`](ENVIRONMENT.md#face-face-search-limits)).
+The vertex-quad and face-face searches run on the triangle narrow phase's
+scheme (`sccd_device_box_search.cuh`): a thread per candidate to start, a
+query's boxes shared out through a block stack of `SCCD_BOX_SHARED_CAP` boxes
+and a global queue that grows from the deficit a launch reports, and each
+query's earliest acceptance in one 64-bit key (its time, rounded down by at
+most 255 ulp, and the contact class) that every thread working on the query
+prunes against. A heavy query is spread over the block instead of holding a
+launch up in one thread; on the HEX8 fold this made the face-face search 2.8×
+and the vertex-quad search 2.9× faster on GH200. Which acceptance a query ends
+on can depend on scheduling, never later than the true contact; the host's
+face-face search is best-first and deterministic. On the last retry round a
+box that finds the queue full is accepted at its earliest time.

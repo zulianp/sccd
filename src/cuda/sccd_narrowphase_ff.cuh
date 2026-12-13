@@ -11,11 +11,15 @@
  * \file
  * \brief Face-face narrow phase for bilinear quads on the device.
  *
- * One thread per candidate pair, running the search of
- * sccd_rootfinder_ff.hpp -- the same code as the host's narrow_phase_ff, so the
- * two explore the same boxes -- in double whatever the storage type, with its
- * queue (SCCD_FF_QUEUE_CAP boxes of 88 bytes) in local memory. A float time of
- * impact is rounded down.
+ * The split, the inclusion, the witness and the classification are the
+ * host's (sccd_rootfinder_ff.hpp), in double whatever the storage type. The
+ * search runs on box_search (sccd_device_box_search.cuh), the scheme of the
+ * triangle narrow phase: a thread per candidate to start, a query's boxes
+ * shared out through a block stack and a global queue, and each query's
+ * earliest acceptance kept in one key that every thread working on it prunes
+ * against. Which acceptance a query ends on can therefore depend on scheduling
+ * (never later than the true contact); the host explores its boxes best-first
+ * and is deterministic. A float time of impact is rounded down.
  *
  * As everywhere in the device API, \p v0, \p v1, \p x and \p quads are device
  * arrays of device row pointers, and the index and output arrays are device

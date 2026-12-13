@@ -347,6 +347,7 @@ set(SCCD_INTERNAL_HEADERS
   src/cuda/sccd_cuda_base.cuh
   src/cuda/sccd_reduce.cuh
   src/cuda/sccd_device_workspace.cuh
+  src/cuda/sccd_device_box_search.cuh
   src/cuda/sccd_device_dfs_stack.cuh
   src/cuda/sccd_gpu_cub.cuh
 )
