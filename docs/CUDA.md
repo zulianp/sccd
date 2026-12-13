@@ -297,6 +297,10 @@ Quads are handled on the device as well as triangles; `QUADSHELL4` meshes
 dispatch to the vertex-quad kernel automatically, and `find_face_face_impacts`
 and `count_face_face_intersections` run there too.
 
+Both run the Tight predicate only, as on the host: TightInclusion's
+acceptance (every domain width within its tolerance, or the function box inside
+the certified error box) and its bisection.
+
 The vertex-quad and face-face searches run on the triangle narrow phase's
 scheme (`sccd_device_box_search.cuh`): a thread per candidate to start, a
 query's boxes shared out through a block stack of `SCCD_BOX_SHARED_CAP` boxes

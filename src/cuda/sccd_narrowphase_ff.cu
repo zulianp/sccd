@@ -75,13 +75,19 @@ namespace sccd {
                 __device__ void load(const int i, State& q) const {
                     sccd::device::load<T, I>((const T* const*)p0.r, (const T* const*)p1.r, (const I* const*)quads.r,
                                              stride, a[i], b[i], q);
-                    ff::prepare(q, tol, Static ? TC(0) : ms, Static ? TC(0) : t_hi);
+                    ff::prepare(q, tol, Static ? TC(0) : ms);
                 }
                 __device__ Box root(const State&) const { return ff::root_domain(Static ? TC(0) : t_hi); }
                 __device__ double start(const Box& box) const { return box.lo[ff::TAU]; }
                 __device__ void clip(Box& box, const double bound) const {
                     if (!Static) box.hi[ff::TAU] = fmin(box.hi[ff::TAU], bound);
                 }
+                // One split a call. Descending several levels a call, as the
+                // vertex-quad search does (SCCD_VQ_LEVELS), measured slower here:
+                // F2F per call on the HEX8 fold (GH200) 0.80 ms at 1 and 4 levels,
+                // 1.14 at 16, 1.18 at 64. A face-face query keeps many live boxes
+                // (witness regions, the 2D root set past first contact), and a
+                // greedy descent in one thread holds work the block would share.
                 __device__ int split(const State& q, const Box& box, double& bound, Box kids[box_search::kMaxKids],
                                      unsigned long long& key) const {
                     KidSink sink{kids, 0};
@@ -229,7 +235,7 @@ namespace sccd {
             p.tol = (TC)tol;
             p.ms = (TC)ms;
             p.t_hi = t_hi;
-            p.depth_limit = max_depth < ff::kMaxDepth ? max_depth : ff::kMaxDepth;
+            p.depth_limit = ff::scaled_depth(max_depth, ff::kAxes);
             box_search::run(p);
             ff_output_kernel<T><<<(nslots + kBlock - 1) / kBlock, kBlock>>>(nslots, p.keys, none, (TC)max_toi, toi,
                                                                              per_query ? contact : nullptr);
@@ -265,7 +271,7 @@ namespace sccd {
             p.tol = (TC)tol;
             p.ms = TC(0);
             p.t_hi = TC(0);
-            p.depth_limit = max_depth < ff::kMaxDepth ? max_depth : ff::kMaxDepth;
+            p.depth_limit = ff::scaled_depth(max_depth, ff::kAxes - 1);
             box_search::run(p);
             unsigned long long* const d_counts = workspace(WorkspaceSlot::Scratch).get_as<unsigned long long>(2);
             SCCD_CHECK_CUDA(cudaMemsetAsync(d_counts, 0, 2 * sizeof(unsigned long long)));

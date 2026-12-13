@@ -101,7 +101,7 @@ namespace sccd {
 
                 const TC t_max = toi_output == ToiOutput::Earliest ? (TC)min_t.load(std::memory_order_relaxed)
                                                                    : (TC)max_toi;
-                ff::prepare(q, (TC)tol, (TC)ms, t_max < TC(1) ? t_max : TC(1));
+                ff::prepare(q, (TC)tol, (TC)ms);
 
                 TC t = t_max;
                 ff::Domain box;
@@ -153,7 +153,7 @@ namespace sccd {
             for (ptrdiff_t i = rbegin; i < rend; ++i) {
                 ff::Query q;
                 ff::load_query<T, I>(x, x, element_stride, quads, aoverlap[i], boverlap[i], q);
-                ff::prepare(q, (TC)tol, TC(0), TC(0));
+                ff::prepare(q, (TC)tol, TC(0));
                 ff::Domain box;
                 const ff::Intersection r = ff::find_intersection(q, max_depth, queue.data(), box);
                 if (result) result[i] = (uint8_t)r;

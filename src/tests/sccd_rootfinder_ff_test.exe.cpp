@@ -95,7 +95,7 @@ namespace {
     }
 
     bool solve(ff::Query& q, double tol, double& t, ff::Domain& box, double ms = 0.0) {
-        ff::prepare(q, tol, ms, 1.0);
+        ff::prepare(q, tol, ms);
         return ff::find_root(q, kDepth, 1.0, g_stack.data(), t, box);
     }
 
@@ -297,7 +297,7 @@ namespace {
             ff::Query s;
             saddle(au, av, 0.0, 0.0, s.a);
             saddle(bu, bv, 0.01 * sgn, 0.01 * sgn, s.b);
-            ff::prepare(s, 1e-8, 0.0, 0.0);
+            ff::prepare(s, 1e-8, 0.0);
             ff::Domain sb;
             const ff::Intersection r = ff::find_intersection(s, kDepth, g_stack.data(), sb);
             CHECK(r == (sgn > 0 ? ff::kIntersects : ff::kClear), "static saddles at c = %+.2f: result %d", 0.01 * sgn, r);

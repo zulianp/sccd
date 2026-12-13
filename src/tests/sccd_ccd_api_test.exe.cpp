@@ -379,9 +379,9 @@ namespace {
             SMESH_TEST_EQ(second->data()[0], 1);
             SMESH_TEST_ASSERT(tois->data()[0] <= 0.5 && tois->data()[0] > 0.39);
             SMESH_TEST_ASSERT(vf_ee_earliest(sc) == 1.0);
-            SMESH_TEST_EQ((long)ccd->count_face_face_intersections(sc.p0, 69, 1e-8), 0l);
+            SMESH_TEST_EQ((long)ccd->count_face_face_intersections(sc.p0, sccd::ff::kMaxDepth, 1e-8), 0l);
             ptrdiff_t undecided = -1;
-            SMESH_TEST_EQ((long)ccd->count_face_face_intersections(sc.p1, 69, 1e-8, &undecided), 1l);
+            SMESH_TEST_EQ((long)ccd->count_face_face_intersections(sc.p1, sccd::ff::kMaxDepth, 1e-8, &undecided), 1l);
             SMESH_TEST_EQ((long)undecided, 0l);
         }
 
@@ -564,8 +564,8 @@ namespace {
         auto host_ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_HOST);
         auto device_ccd = sccd::CCD<T>::create(sc.mesh, smesh::EXECUTION_SPACE_DEVICE);
         ptrdiff_t hu = -1, du = -1;
-        const ptrdiff_t hn = host_ccd->count_face_face_intersections(sc.p1, 69, 1e-8, &hu);
-        const ptrdiff_t dn = device_ccd->count_face_face_intersections(smesh::to_device(sc.p1), 69, 1e-8, &du);
+        const ptrdiff_t hn = host_ccd->count_face_face_intersections(sc.p1, sccd::ff::kMaxDepth, 1e-8, &hu);
+        const ptrdiff_t dn = device_ccd->count_face_face_intersections(smesh::to_device(sc.p1), sccd::ff::kMaxDepth, 1e-8, &du);
         std::printf("  intersecting at t = 1: host %td (%td undecided), device %td (%td undecided)\n", hn, hu, dn, du);
         SMESH_TEST_ASSERT(hn > 0);
         SMESH_TEST_EQ((long)dn, (long)hn);
