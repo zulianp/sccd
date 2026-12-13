@@ -304,7 +304,7 @@ and a global queue that grows from the deficit a launch reports, and each
 query's earliest acceptance in one 64-bit key (its time, rounded down by at
 most 255 ulp, and the contact class) that every thread working on the query
 prunes against. A heavy query is spread over the block instead of holding a
-launch up in one thread; on the HEX8 fold this made the face-face search 2.8×
+launch up in one thread; on the HEX8 fold this made the face-face search 2.6×
 and the vertex-quad search 2.9× faster on GH200. Which acceptance a query ends
 on can depend on scheduling, never later than the true contact; the host's
 face-face search is best-first and deterministic. On the last retry round a
