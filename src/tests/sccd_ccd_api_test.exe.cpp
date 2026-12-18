@@ -266,6 +266,28 @@ namespace {
         return SMESH_TEST_SUCCESS;
     }
 
+    // The edges of a skin, each once, (lower node, higher node): as many as Euler's formula gives for a
+    // closed surface, V - E + F = 2. smesh's edge graph of a quad skin holds every edge in both
+    // directions, which would have doubled the edge-edge queries; a triangle skin's is upper
+    // triangular.
+    int test_skin_edges_each_once() {
+        auto hex = smesh::Mesh::create_hex8_cube(smesh::Communicator::self(), 3, 2, 2, 0, 0, 0, 1, 1, 1);
+        auto tet = smesh::Mesh::create_tet4_cube(smesh::Communicator::self(), 3, 2, 2, 0, 0, 0, 1, 1, 1);
+        for (auto& volume : {hex, tet}) {
+            auto skin = smesh::skin(volume);
+            auto ccd = sccd::CCD<T>::create(skin, smesh::EXECUTION_SPACE_HOST);
+            ccd->initialize();
+            const auto& edges = ccd->edges();
+            const ptrdiff_t n_edges = edges->extent(1);
+            const ptrdiff_t euler = skin->n_nodes() + skin->n_elements() - 2;
+            std::printf("  %-10s skin: %ld edges, Euler %ld\n", smesh::type_to_string(skin->element_type(0)),
+                        (long)n_edges, (long)euler);
+            SMESH_TEST_EQ(n_edges, euler);
+            for (ptrdiff_t e = 0; e < n_edges; ++e) SMESH_TEST_ASSERT(edges->data()[0][e] < edges->data()[1][e]);
+        }
+        return SMESH_TEST_SUCCESS;
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -275,6 +297,7 @@ int main(int argc, char** argv) {
         SMESH_RUN_TEST(test_find_impact_times);
         SMESH_RUN_TEST(test_staged_matches_oneshot);
         SMESH_RUN_TEST(test_tuner_does_not_change_the_answer);
+        SMESH_RUN_TEST(test_skin_edges_each_once);
     }
     SMESH_UNIT_TEST_FINALIZE();
     return SMESH_UNIT_TEST_ERR();
