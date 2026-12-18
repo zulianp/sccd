@@ -5,8 +5,13 @@
 #cmakedefine SCCD_ENABLE_TBB
 #cmakedefine SCCD_ENABLE_TIGHT_INCLUSION
 #cmakedefine SCCD_ENABLE_SMESH
+// Also compile definitions of the sccd target (CMakeLists.txt): defined there, they stay as they are.
+#ifndef SCCD_ENABLE_CUDA
 #cmakedefine SCCD_ENABLE_CUDA
+#endif
+#ifndef SCCD_ENABLE_HIP
 #cmakedefine SCCD_ENABLE_HIP
+#endif
 #cmakedefine SCCD_SMESH_HAS_AT_CONTEXT_TEARDOWN
 
 #endif
