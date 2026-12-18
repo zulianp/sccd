@@ -307,7 +307,7 @@ namespace sccd {
                 body<P, N>(p, g_out, qid, cur, active);
             }
 
-            __global__ inline void init_keys_kernel(unsigned long long* const keys, const int n, const unsigned long long key) {
+            static __global__ void init_keys_kernel(unsigned long long* const keys, const int n, const unsigned long long key) {
                 const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
                 if (i < n) keys[i] = key;
             }

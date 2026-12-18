@@ -907,8 +907,10 @@ namespace sccd {
                 } else {
                     const unsigned first =
                         (threadIdx.x & (SCCD_WARP_SIZE - 1)) & ~(unsigned)(SCCD_C2D_LANE_GROUP - 1);
+                    // The low SCCD_C2D_LANE_GROUP bits; shifted down from all ones, so that this
+                    // discarded branch at a whole warp does not shift by the mask's width.
                     const device::lane_mask_t bits =
-                        (device::lane_mask_t(1) << SCCD_C2D_LANE_GROUP) - device::lane_mask_t(1);
+                        ~device::lane_mask_t(0) >> (8 * sizeof(device::lane_mask_t) - SCCD_C2D_LANE_GROUP);
 #if defined(SCCD_ENABLE_HIP)
                     return (__ballot(p) >> first) & bits;
 #else
