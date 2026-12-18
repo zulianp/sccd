@@ -18,7 +18,20 @@
 namespace sccd {
     namespace detail {
         /** \brief The outputs a device step allocates, one pool slot each. */
-        enum DeviceOutputSlot { kFOverlap = 0, kVOverlap, kE0Overlap, kE1Overlap, kVfTois, kEeTois, kNumDeviceOutputSlots };
+        enum DeviceOutputSlot {
+            kFOverlap = 0,
+            kVOverlap,
+            kE0Overlap,
+            kE1Overlap,
+            kVfTois,
+            kEeTois,
+            kFfFirst,
+            kFfSecond,
+            kFfTois,
+            kFfContact,
+            kFfKind,
+            kNumDeviceOutputSlots
+        };
 
         struct DeviceOutputPool;
 

@@ -52,19 +52,12 @@
  *    drop, because dropping a box that may contain a root is the one way this
  *    algorithm loses a collision.
  *
- * The per-thread stack is sized from `SCCD_VQ_MAX_DEPTH` (128) so that overflow
- * cannot occur, and the search depth is clamped to what it holds. Neither limit
- * can cost a collision -- exhaustion accepts, and accepting is always safe -- so
- * what a short search buys is false positives and a time of impact further
- * before the true one than it needs to be. That is an accuracy cost rather than
- * a safety one, and it would otherwise be silent, so a `max_depth` beyond what
- * the stack holds is reported on stderr.
- *
- * The stack is deliberately larger than the default depth of 69 needs. Measured
- * on GH200, growing it from 8 KB to 29 KB per thread changes neither the
- * register count (255) nor the spill (112/216 bytes) nor the runtime: only the
- * entries a search reaches are ever touched. Depth is what costs, and headroom
- * for it is free.
+ * The search runs on box_search (sccd_device_box_search.cuh), the scheme of
+ * the triangle narrow phase: a thread per query to start, a query's boxes
+ * shared out through a block stack and a global queue that grows on demand, so
+ * neither the depth nor a query's box count is bounded by a per-thread stack.
+ * On the last retry round a box that finds the queue full is accepted at its
+ * `t` lower bound, as at the depth cap: early, never late.
  *
  * Arithmetic is double throughout regardless of the storage type: the error
  * bound and the tolerances that terminate the search are too close together in

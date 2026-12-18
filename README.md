@@ -89,6 +89,16 @@ device kernel.
 two and the solver searches a surface you did not mean — silently, since it still
 returns a valid time of impact for that surface.
 
+**Curved faces need the face-face query.** Vertex-face and edge-edge find every
+first contact between flat triangles, not between bilinear quads: an edge can
+touch a quad's interior with both its ends clear, and two quads can touch inside
+both and then cut each other along a loop no edge crosses. `narrow_phase_ff`
+solves for the earliest time two quads share a point over their closed
+parameter squares, so it finds all four kinds, and names each contact
+vertex-face, edge-edge, edge-face or face-face by the features that meet.
+`narrow_phase_ff_static` counts quads that intersect at given positions. See
+[`docs/API.md`](docs/API.md#face-face-queries-on-quad-meshes).
+
 ## Layout
 
 ```
