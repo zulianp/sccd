@@ -80,6 +80,8 @@
 #include "sccd_narrowphase.cuh"
 #include "sccd_broadphase.cuh"
 #include "sccd_narrowphase_vq.cuh"
+#include "sccd_narrowphase_ff.cuh"
+#include "sccd_narrowphase_ff.hpp"
 
 #include "sccd_narrowphase.hpp"
 #include "sccd_narrowphase_quad.hpp"
@@ -92,6 +94,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <random>
 #include <string>
 #include <cstring>
 #include <vector>
@@ -733,6 +736,174 @@ namespace {
         return toi;
     }
 
+    // ------------------------------------------------------------ face-face
+
+    // The planted contacts of sccd_rootfinder_ff_test: patch B, of random shape,
+    // passes through A's point (s1, t1) with its own point (s2, t2) at tau,
+    // approaching along -z from well clear. The first contact is at tau or
+    // earlier.
+    using FfMotion = double[2][4][3];
+
+    void ff_bilinear(const FfMotion& x, const double tau, const double s, const double t, double X[3]) {
+        for (int d = 0; d < 3; ++d) {
+            double p[4];
+            for (int k = 0; k < 4; ++k) p[k] = (1 - tau) * x[0][k][d] + tau * x[1][k][d];
+            X[d] = (1 - t) * ((1 - s) * p[0] + s * p[1]) + t * ((1 - s) * p[2] + s * p[3]);
+        }
+    }
+
+    void ff_random_patch(std::mt19937& rng, const double h, const double m, const double c[3], FfMotion& x) {
+        std::uniform_real_distribution<double> u(-1, 1);
+        for (int k = 0; k < 4; ++k) {
+            const double base[3] = {c[0] + h * ((k & 1) ? 0.5 : -0.5) + 0.3 * h * u(rng),
+                                    c[1] + h * ((k & 2) ? 0.5 : -0.5) + 0.3 * h * u(rng), c[2] + 0.4 * h * u(rng)};
+            for (int d = 0; d < 3; ++d) {
+                x[0][k][d] = base[d];
+                x[1][k][d] = base[d] + m * u(rng);
+            }
+        }
+    }
+
+    double ff_planted(std::mt19937& rng, FfMotion& a, FfMotion& b) {
+        std::uniform_real_distribution<double> p01(0, 1), u(-1, 1);
+        const double ca[3] = {0, 0, 0};
+        const double cb[3] = {0.3 * u(rng), 0.3 * u(rng), 0.0};
+        ff_random_patch(rng, 1.0, 0.3, ca, a);
+        FfMotion star;
+        ff_random_patch(rng, 1.0, 0.0, cb, star);
+        const double tau = 0.2 + 0.75 * p01(rng);
+        const double s1 = p01(rng), t1 = p01(rng), s2 = p01(rng), t2 = p01(rng);
+        double XA[3], XB[3];
+        ff_bilinear(a, tau, s1, t1, XA);
+        ff_bilinear(star, 0.0, s2, t2, XB);
+        for (int k = 0; k < 4; ++k) {
+            const double w[3] = {0.2 * u(rng), 0.2 * u(rng), -8.0 + 0.2 * u(rng)};
+            for (int d = 0; d < 3; ++d) {
+                const double at = star[0][k][d] + XA[d] - XB[d];
+                b[0][k][d] = at - tau * w[d];
+                b[1][k][d] = at + (1 - tau) * w[d];
+            }
+        }
+        return tau;
+    }
+
+    /**
+     * The device face-face search against planted contacts, three times: it
+     * shares each query's boxes between threads, so which acceptance wins
+     * depends on scheduling, and what must hold on every run is that each
+     * contact is found and none is reported late. The host's answers are
+     * printed beside it.
+     */
+    int test_face_face_planted() {
+        const int n = 2000;
+        const double tol = 1e-6, ms = 1e-3;
+        std::mt19937 rng(11);
+        std::vector<double> x0[3], x1[3];
+        for (int d = 0; d < 3; ++d) {
+            x0[d].resize(8 * n);
+            x1[d].resize(8 * n);
+        }
+        std::vector<idx_t> quad[4], ca(n), cb(n);
+        for (int k = 0; k < 4; ++k) quad[k].resize(2 * n);
+        std::vector<double> tau(n);
+        for (int i = 0; i < n; ++i) {
+            FfMotion a, b;
+            tau[i] = ff_planted(rng, a, b);
+            for (int k = 0; k < 4; ++k) {
+                for (int d = 0; d < 3; ++d) {
+                    x0[d][8 * i + k] = a[0][k][d];
+                    x1[d][8 * i + k] = a[1][k][d];
+                    x0[d][8 * i + 4 + k] = b[0][k][d];
+                    x1[d][8 * i + 4 + k] = b[1][k][d];
+                }
+                quad[k][2 * i] = 8 * i + k;
+                quad[k][2 * i + 1] = 8 * i + 4 + k;
+            }
+            ca[i] = 2 * i;
+            cb[i] = 2 * i + 1;
+        }
+
+        // Host.
+        std::vector<double> htoi(n);
+        std::vector<std::uint8_t> hcontact(n);
+        {
+            double* p0[3] = {x0[0].data(), x0[1].data(), x0[2].data()};
+            double* p1[3] = {x1[0].data(), x1[1].data(), x1[2].data()};
+            idx_t* q[4] = {quad[0].data(), quad[1].data(), quad[2].data(), quad[3].data()};
+            sccd::narrow_phase_ff<double, idx_t>(n, ca.data(), cb.data(), p0, p1, 1, q, 1.0, htoi.data(), hcontact.data(),
+                                                 kMaxDepth, tol, ms, sccd::ToiOutput::PerPair);
+        }
+
+        // Device: rows of device memory behind device arrays of row pointers.
+        auto upload = [](const void* src, const size_t bytes) {
+            void* d = nullptr;
+            SCCD_CUDA_CHECK(cudaMalloc(&d, bytes));
+            SCCD_CUDA_CHECK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
+            return d;
+        };
+        double* d0[3];
+        double* d1[3];
+        idx_t* dq[4];
+        for (int d = 0; d < 3; ++d) {
+            d0[d] = (double*)upload(x0[d].data(), x0[d].size() * sizeof(double));
+            d1[d] = (double*)upload(x1[d].data(), x1[d].size() * sizeof(double));
+        }
+        for (int k = 0; k < 4; ++k) dq[k] = (idx_t*)upload(quad[k].data(), quad[k].size() * sizeof(idx_t));
+        double** dp0 = (double**)upload(d0, sizeof(d0));
+        double** dp1 = (double**)upload(d1, sizeof(d1));
+        idx_t** dquads = (idx_t**)upload(dq, sizeof(dq));
+        idx_t* da = (idx_t*)upload(ca.data(), n * sizeof(idx_t));
+        idx_t* db = (idx_t*)upload(cb.data(), n * sizeof(idx_t));
+        double* dtoi = nullptr;
+        std::uint8_t* dcontact = nullptr;
+        SCCD_CUDA_CHECK(cudaMalloc(&dtoi, n * sizeof(double)));
+        SCCD_CUDA_CHECK(cudaMalloc(&dcontact, n));
+
+        int bad = 0;
+        for (int run = 0; run < 3; ++run) {
+            sccd::device::narrow_phase_ff<double, idx_t>(n, da, db, dp0, dp1, 1, dquads, 1.0, dtoi, dcontact, kMaxDepth,
+                                                         tol, ms, sccd::ToiOutput::PerPair);
+            std::vector<double> t(n);
+            std::vector<std::uint8_t> c(n);
+            SCCD_CUDA_CHECK(cudaMemcpy(t.data(), dtoi, n * sizeof(double), cudaMemcpyDeviceToHost));
+            SCCD_CUDA_CHECK(cudaMemcpy(c.data(), dcontact, n, cudaMemcpyDeviceToHost));
+            int missed = 0, late = 0, same = 0, classes = 0;
+            double worst_late = 0, diff = 0;
+            for (int i = 0; i < n; ++i) {
+                if (!(t[i] < 1.0) || c[i] == sccd::ff::kNoContact) {
+                    ++missed;
+                    continue;
+                }
+                // The rounding of the construction moves the root by ~eps.
+                if (t[i] > tau[i] + 1e-12) {
+                    ++late;
+                    worst_late = std::fmax(worst_late, t[i] - tau[i]);
+                }
+                same += t[i] == htoi[i];
+                classes += c[i] == hcontact[i];
+                diff = std::fmax(diff, std::fabs(t[i] - htoi[i]));
+            }
+            std::printf("  device face-face planted run %d     queries=%d   missed=%d   late=%d   worst_late=%.3e   "
+                        "host's time %d, host's class %d, worst difference %.3e\n",
+                        run, n, missed, late, worst_late, same, classes, diff);
+            bad += (missed != 0 || late != 0);
+        }
+
+        for (int d = 0; d < 3; ++d) {
+            cudaFree(d0[d]);
+            cudaFree(d1[d]);
+        }
+        for (int k = 0; k < 4; ++k) cudaFree(dq[k]);
+        cudaFree(dp0);
+        cudaFree(dp1);
+        cudaFree(dquads);
+        cudaFree(da);
+        cudaFree(db);
+        cudaFree(dtoi);
+        cudaFree(dcontact);
+        return bad;
+    }
+
 }  // namespace
 
 int main() {
@@ -839,6 +1010,8 @@ int main() {
 
         std::printf("\n");
     }
+
+    bad += test_face_face_planted();
 
     if (bad) {
         std::printf("FAILED: %d configuration(s) missed a collision or reported a late time of impact\n",

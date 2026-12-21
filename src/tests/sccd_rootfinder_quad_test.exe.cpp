@@ -1,18 +1,10 @@
-// Accuracy gate for the vertex-quad root finder.
+// Accuracy gate for the vertex-quad narrow phase: the tight kernel
+// (sccd_narrowphase_tight.hpp, kTightVQ), which narrow_phase_vq runs.
 //
-// The quad path had no such gate. `ti_oracle` reads triangle query sets only, so
-// the one code path in this repository where an unsound rejection was actually
-// found -- `codomain_acceptance_vq` padding with machine epsilon instead of the
-// certified bound -- is the one path nothing was checking. That is also the path
-// the optimised kernel changes, so it needs checking before the optimisation can
-// be trusted.
-//
-// Three checks, in increasing strength:
-//
-//  1. The factored evaluation agrees with the reference `diff_vq` to well inside
-//     the certified numerical error bound. This is the soundness link for the
-//     regrouping: the rejection test pads by that bound, so a difference safely
-//     inside it cannot turn an accept into a reject.
+//  1. The rounding bound. The rejection test pads by numerical_error_bound_vq,
+//     derived for the tight corner expression; here the computed corners are
+//     compared with a double-double evaluation of the exact value on random
+//     queries at scales 1e-6 to 1e6. A bound that is too small can lose a root.
 //
 //  2. Constructed queries with an analytic time of impact. A vertex crossing a
 //     stationary planar quad has a root that can be written down, so the kernel
@@ -23,8 +15,12 @@
 //     the kernel must report a hit no later. Earlier is allowed -- that is the
 //     safe direction and the whole design leans on it, which is also why the
 //     obvious reference does not work; see the note above planted_query.
+//
+//  4-6. Scale invariance, slow motion and both output modes of the entry point.
 
 #include "sccd_narrowphase_quad.hpp"
+#include "sccd_narrowphase_tight.hpp"
+#include "sccd_numerical_error.hpp"
 #include "sccd_rootfinder_quad.hpp"
 
 #include <cmath>
@@ -87,46 +83,82 @@ namespace {
     }
 
     // ---------------------------------------------------------------------
-    // 1. The factored evaluation against the reference.
+    // 1. The rounding bound of the tight corner, against double-double.
     // ---------------------------------------------------------------------
-    int check_evaluation_agrees(const int n_queries, const int n_samples) {
-        std::mt19937 rng(20260903);
-        std::uniform_real_distribution<double> unit(0.0, 1.0);
-        double worst_ratio = 0.0;
+    struct DD {
+        double hi, lo;
+    };
+    DD two_sum(const double a, const double b) {
+        const double s = a + b;
+        const double bb = s - a;
+        return {s, (a - (s - bb)) + (b - bb)};
+    }
+    DD two_prod(const double a, const double b) {
+        const double p = a * b;
+        return {p, std::fma(a, b, -p)};
+    }
+    DD add(const DD a, const DD b) {
+        DD s = two_sum(a.hi, b.hi);
+        s.lo += a.lo + b.lo;
+        return two_sum(s.hi, s.lo);
+    }
+    DD mul(const DD a, const DD b) {
+        DD p = two_prod(a.hi, b.hi);
+        p.lo += a.hi * b.lo + a.lo * b.hi;
+        return two_sum(p.hi, p.lo);
+    }
+    DD neg(const DD a) { return {-a.hi, -a.lo}; }
+    // a + (b - a) w, exactly (to double-double)
+    DD lerp(const DD a, const DD b, const double w) { return add(a, mul(add(b, neg(a)), {w, 0})); }
 
+    int check_rounding_bound(const int n_queries, const int n_samples) {
+        std::mt19937 rng(20261213);
+        std::uniform_real_distribution<double> unit(0.0, 1.0), sym(-1.0, 1.0), lg(-6.0, 6.0);
+        double worst = 0.0;
         for (int i = 0; i < n_queries; ++i) {
-            const Query q = random_query(rng, 3.0);
-
+            const double scale = std::pow(10.0, lg(rng));
+            const double offset = scale * std::pow(10.0, 3 * sym(rng));
+            S st[5][3], en[5][3], dl[5][3];
+            for (int k = 0; k < 5; ++k) {
+                for (int d = 0; d < 3; ++d) {
+                    st[k][d] = offset + scale * sym(rng);
+                    en[k][d] = offset + scale * sym(rng);
+                    dl[k][d] = en[k][d] - st[k][d];
+                }
+            }
             S err[3];
-            sccd::vq_numerical_error<S>(
-                q.sv, q.s[0], q.s[1], q.s[2], q.s[3], q.ev, q.e[0], q.e[1], q.e[2], q.e[3], err);
-
+            sccd::numerical_error_bound_vq<S>(st, en, err);
             for (int j = 0; j < n_samples; ++j) {
-                const S t = (S)unit(rng), u = (S)unit(rng), v = (S)unit(rng);
-
-                S ref[3];
-                sccd::diff_vq<S>(q.sv, q.s[0], q.s[1], q.s[2], q.s[3],
-                                 q.ev, q.e[0], q.e[1], q.e[2], q.e[3], t, u, v, ref);
-
-                sccd::VQFrame<S> frame;
-                sccd::vq_frame_at<S>(q.sv, q.s[0], q.s[1], q.s[2], q.s[3],
-                                     q.ev, q.e[0], q.e[1], q.e[2], q.e[3], t, frame);
-                S fact[3];
-                sccd::vq_eval_frame<S>(frame, u, v, fact);
-
-                for (int c = 0; c < 3; ++c) {
-                    const double diff = std::fabs((double)ref[c] - (double)fact[c]);
-                    const double ratio = diff / (double)err[c];
-                    if (ratio > worst_ratio) worst_ratio = ratio;
-                    if (!(diff <= (double)err[c])) {
-                        fail("factored evaluation outside the certified bound", diff, (double)err[c]);
+                // Random parameters, and the corners 0 and 1 the search really uses.
+                S par[3];
+                for (int k = 0; k < 3; ++k) {
+                    const int pick = (int)(unit(rng) * 4);
+                    par[k] = pick == 0 ? S(0) : (pick == 1 ? S(1) : (S)unit(rng));
+                }
+                for (int d = 0; d < 3; ++d) {
+                    S a[5], dd[5];
+                    for (int k = 0; k < 5; ++k) {
+                        a[k] = st[k][d];
+                        dd[k] = dl[k][d];
+                    }
+                    const S computed = sccd::tight_corner<sccd::kTightVQ, S>(a, dd, par[0], par[1], par[2]);
+                    DD p[5];
+                    for (int k = 0; k < 5; ++k) p[k] = lerp({st[k][d], 0}, {en[k][d], 0}, par[0]);
+                    const DD lo = lerp(p[1], p[2], par[1]);
+                    const DD hi = lerp(p[3], p[4], par[1]);
+                    const DD face = lerp(lo, hi, par[2]);
+                    const DD exact = add(p[0], neg(face));
+                    const double e = std::fabs((computed - exact.hi) - exact.lo);
+                    const double ratio = err[d] > 0 ? e / err[d] : (e > 0 ? 1e300 : 0.0);
+                    worst = std::max(worst, ratio);
+                    if (!(e <= err[d])) {
+                        fail("tight vertex-quad corner outside numerical_error_bound_vq", e, err[d]);
                         return 1;
                     }
                 }
             }
         }
-        std::printf("  evaluation agreement: worst difference is %.3g of the certified bound\n",
-                    worst_ratio);
+        std::printf("  rounding: worst error is %.3f of numerical_error_bound_vq (40 eps M; derived 36)\n", worst);
         return 0;
     }
 
@@ -134,35 +166,24 @@ namespace {
     // Run the shipped kernel on one query.
     // ---------------------------------------------------------------------
     bool run_kernel(const Query& q, const int max_depth, const S tol, S& toi_out) {
-        S tols[3], widths[3], err[3];
-        sccd::compute_vertex_quad_tolerance<S>(
-            tol, q.sv, q.s[0], q.s[1], q.s[2], q.s[3], q.ev, q.e[0], q.e[1], q.e[2], q.e[3], tols);
-        sccd::compute_vertex_quad_codomain_widths<S>(
-            q.sv, q.s[0], q.s[1], q.s[2], q.s[3], q.ev, q.e[0], q.e[1], q.e[2], q.e[3], widths);
-        sccd::normalize_vertex_quad_codomain_widths<S>(widths);
-        sccd::vq_numerical_error<S>(
-            q.sv, q.s[0], q.s[1], q.s[2], q.s[3], q.ev, q.e[0], q.e[1], q.e[2], q.e[3], err);
-
-        S t = S(1), u = S(0), v = S(0);
-        std::vector<sccd::Box<S>> stack;
-        stack.push_back(sccd::unit_domain_box<S>());
-
-        bool hit = false;
-        while (!stack.empty()) {
-            sccd::Box<S> box = stack.back();
-            stack.pop_back();
-            if (box.tuv[0].lower >= t) continue;
-            box.tuv[0].upper = sccd::min<S>(box.tuv[0].upper, t);
-            if (sccd::find_root_grid_adaptive_split_vq<S>(
-                    max_depth, tol, tols, err, widths,
-                    q.sv, q.s[0], q.s[1], q.s[2], q.s[3],
-                    q.ev, q.e[0], q.e[1], q.e[2], q.e[3],
-                    box, t, u, v, stack)) {
-                hit = true;
+        S x0[3][5], x1[3][5];
+        for (int d = 0; d < 3; ++d) {
+            x0[d][0] = q.sv[d];
+            x1[d][0] = q.ev[d];
+            for (int k = 0; k < 4; ++k) {
+                x0[d][k + 1] = q.s[k][d];
+                x1[d][k + 1] = q.e[k][d];
             }
         }
-        toi_out = t;
-        return hit;
+        S* v0[3] = {x0[0], x0[1], x0[2]};
+        S* v1[3] = {x1[0], x1[1], x1[2]};
+        int n0[1] = {1}, n1[1] = {2}, n2[1] = {3}, n3[1] = {4};
+        int* quads[4] = {n0, n1, n2, n3};
+        const int vi[1] = {0}, qi[1] = {0};
+        S toi = S(1);
+        sccd::narrow_phase_vq<S, int>(1, vi, qi, v0, v1, 1, quads, S(1), &toi, max_depth, tol, sccd::ToiOutput::PerPair);
+        toi_out = toi;
+        return toi < S(1);
     }
 
     // ---------------------------------------------------------------------
@@ -202,16 +223,16 @@ namespace {
         const S u_star = (S)param(rng);
         const S v_star = (S)param(rng);
 
-        sccd::VQFrame<S> frame;
-        sccd::vq_frame_at<S>(p.q.sv, p.q.s[0], p.q.s[1], p.q.s[2], p.q.s[3],
-                             p.q.ev, p.q.e[0], p.q.e[1], p.q.e[2], p.q.e[3], t_star, frame);
-        // vq_frame_at only reads the quad for P; V needs the vertex, which is what
-        // we are about to choose, so recompute the quad point directly.
+        // The quad's point at (t*, u*, v*): its nodes at t*, blended in (u, v).
+        S P[4][3];
+        for (int k = 0; k < 4; ++k) {
+            for (int d = 0; d < 3; ++d) P[k][d] = (S(1) - t_star) * p.q.s[k][d] + t_star * p.q.e[k][d];
+        }
         const S omu = S(1) - u_star, omv = S(1) - v_star;
         const S w[4] = {omu * omv, u_star * omv, omu * v_star, u_star * v_star};
         S Q[3];
         for (int d = 0; d < 3; ++d) {
-            Q[d] = w[0] * frame.P[0][d] + w[1] * frame.P[1][d] + w[2] * frame.P[2][d] + w[3] * frame.P[3][d];
+            Q[d] = w[0] * P[0][d] + w[1] * P[1][d] + w[2] * P[2][d] + w[3] * P[3][d];
         }
 
         S dvec[3];
@@ -438,17 +459,8 @@ namespace {
     }
 
     // ---------------------------------------------------------------------
-    // 6. The shipped entry point, not just the free root finder.
-    //
-    // Checks 1-5 call `find_root_grid_adaptive_split_vq` directly and build the
-    // tolerances with the three separate `compute_vertex_quad_tolerance` /
-    // `compute_vertex_quad_codomain_widths` / `vq_numerical_error` calls.
-    // `narrow_phase_vq` instead goes through the one-pass `vq_prepare`, which
-    // recomputes all three. Nothing else in the repository runs both forms on the
-    // same query, so a divergence between them would be invisible.
-    //
-    // This also covers ToiOutput::Earliest, the shared-minimum path, which is the
-    // only thing that exercises the quad atomics.
+    // 6. The entry point with several queries, in both output modes: per pair,
+    // and ToiOutput::Earliest, the shared minimum across queries.
     // ---------------------------------------------------------------------
     int check_entry_point() {
         // Two vertices against one stationary unit square: one crosses at t=1/2,
@@ -511,8 +523,8 @@ namespace {
 }  // namespace
 
 int main() {
-    std::printf("1. factored evaluation vs the reference\n");
-    check_evaluation_agrees(400, 40);
+    std::printf("1. rounding bound of the tight corner vs double-double\n");
+    check_rounding_bound(20000, 20);
 
     std::printf("2. analytic times of impact\n");
     check_analytic();
@@ -529,6 +541,6 @@ int main() {
     std::printf("6. the shipped entry point\n");
     check_entry_point();
 
-    std::printf("%s\n", failures ? "FAIL" : "OK: the vertex-quad root finder is conservative on every check");
+    std::printf("%s\n", failures ? "FAIL" : "OK: the vertex-quad narrow phase is conservative on every check");
     return failures ? 1 : 0;
 }

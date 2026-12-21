@@ -204,6 +204,7 @@ table from host code.
 | Cell-list broad phase | `sccd::device::cell2d_*` | `sccd_cell2d_broadphase.cuh` |
 | Narrow phase, triangles | `sccd::device::narrow_phase_vf`, `narrow_phase_ee` | `sccd_narrowphase.cuh` |
 | Narrow phase, quads | `sccd::device::narrow_phase_vq` | `sccd_narrowphase_vq.cuh` |
+| Face-face, quads | `sccd::device::narrow_phase_ff`, `narrow_phase_ff_static`, `typed_contacts` | `sccd_narrowphase_ff.cuh` |
 
 The broad phase is count-then-fill on both processors: the count pass writes
 prefix offsets, so the exact output size is known before a pair is written. Read
@@ -293,4 +294,22 @@ ccd->narrow_phase(max_toi, vf_tois, ee_tois, max_depth, tol);
 by reference in any wrapper you write around this.
 
 Quads are handled on the device as well as triangles; `QUADSHELL4` meshes
-dispatch to the vertex-quad kernel automatically.
+dispatch to the vertex-quad kernel automatically, and `find_face_face_impacts`
+and `count_face_face_intersections` run there too.
+
+Both run the Tight predicate only, as on the host: TightInclusion's
+acceptance (every domain width within its tolerance, or the function box inside
+the certified error box) and its bisection.
+
+The vertex-quad and face-face searches run on the triangle narrow phase's
+scheme (`sccd_device_box_search.cuh`): a thread per candidate to start, a
+query's boxes shared out through a block stack of `SCCD_BOX_SHARED_CAP` boxes
+and a global queue that grows from the deficit a launch reports, and each
+query's earliest acceptance in one 64-bit key (its time, rounded down by at
+most 255 ulp, and the contact class) that every thread working on the query
+prunes against. A heavy query is spread over the block instead of holding a
+launch up in one thread; on the HEX8 fold this made the face-face search 2.6×
+and the vertex-quad search 2.9× faster on GH200. Which acceptance a query ends
+on can depend on scheduling, never later than the true contact; the host's
+face-face search is best-first and deterministic. On the last retry round a
+box that finds the queue full is accepted at its earliest time.

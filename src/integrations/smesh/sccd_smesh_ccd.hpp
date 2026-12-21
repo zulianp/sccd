@@ -8,6 +8,7 @@
 #include "sccd_broadphase_cell2d.hpp"
 #include "sccd_narrowphase.hpp"
 #include "sccd_narrowphase_quad.hpp"
+#include "sccd_narrowphase_ff.hpp"
 #include "smesh_device_buffer.hpp"
 #include "smesh_elem_type.hpp"
 #include "smesh_graph.hpp"
@@ -19,6 +20,7 @@
 #include "sccd_cell2d_broadphase.cuh"
 #include "sccd_narrowphase.cuh"
 #include "sccd_narrowphase_vq.cuh"
+#include "sccd_narrowphase_ff.cuh"
 #include "sccd_vaabb.cuh"
 
 #include "sccd_gpu_runtime.h"
@@ -216,6 +218,135 @@ namespace sccd {
 
         void set_box_rounding(const sccd::BoxRounding rounding) { rounding_ = rounding; }
 
+        // ---- Face-face (quad skins) ------------------------------------------
+        //
+        // On a quad skin vertex-face and edge-edge do not see every first
+        // contact: a bilinear face is curved, and an edge can meet a face, or a
+        // face a face, inside both while every vertex and edge stays clear
+        // (sccd_rootfinder_ff.hpp). These entry points run the face-face query
+        // over every pair of faces sharing no node. Faces sharing a node are
+        // in contact at it for the whole step; their other contacts are left
+        // to vertex-face and edge-edge.
+
+        /// Whether the mesh's faces are quads, for which the face-face query exists.
+        bool has_face_face() const { return face_element_type_ == smesh::QUADSHELL4; }
+
+        /// Each quad's four edges (ids in edges()), by side: 0 = corners 0 1, 1 = 1 3, 2 = 2 3, 3 = 0 2 of the
+        /// lexicographic order. Empty for a triangle skin.
+        const smesh::SharedBuffer<smesh::idx_t*>& face_edges() {
+            if (!vaabb_) init();
+            return fe_;
+        }
+
+        /**
+         * \brief Face-face impacts of the motion points_t0 -> points_t1.
+         *
+         * One entry per candidate pair of faces: \p kind is ff::ContactKind (-1
+         * for no contact), and (\p first, \p second) are (node, face) for
+         * vertex-face, (edge, edge) for edge-edge, (edge, face) for edge-face and
+         * (face, face) for face-face; \p tois the time (1 for none). The time is
+         * never later than the faces first meet, and is the earliest time found
+         * at which they are within \p ms of each other or meet to within \p tol
+         * (narrow_phase_ff). The kind names the features of their closest points
+         * then, so a vertex-face or edge-edge contact this query also sees comes
+         * out as one, with the ids the other queries use.
+         */
+        int find_face_face_impacts(const smesh::SharedBuffer<scalar_t*>& points_t0,
+                                   const smesh::SharedBuffer<scalar_t*>& points_t1,
+                                   smesh::SharedBuffer<int8_t>& kind,
+                                   smesh::SharedBuffer<smesh::idx_t>& first,
+                                   smesh::SharedBuffer<smesh::idx_t>& second,
+                                   smesh::SharedBuffer<scalar_t>& tois,
+                                   const int max_depth,
+                                   const scalar_t tol,
+                                   const scalar_t ms) {
+            SMESH_TRACE_SCOPE("CCD::find_face_face_impacts");
+            if (!has_face_face()) SMESH_ERROR("sccd: the face-face query needs quad faces\n");
+            if (!vaabb_) init();
+            face_face_candidates_(points_t0, points_t1);
+            const ptrdiff_t n = ff_first_->size();
+            if (execution_space_ == smesh::EXECUTION_SPACE_HOST) {
+                ff_tois_ = smesh::create_buffer<scalar_t>(n, execution_space_);
+                ff_contact_ = smesh::create_buffer<uint8_t>(n, execution_space_);
+                ff_kind_ = smesh::create_buffer<int8_t>(n, execution_space_);
+                if (n > 0) {
+                    SMESH_TRACE_SCOPE("Narrow phase: F2F");
+                    sccd::narrow_phase_ff<scalar_t, smesh::idx_t>(n, ff_first_->data(), ff_second_->data(),
+                                                                  points_t0->data(), points_t1->data(), 1,
+                                                                  faces_->data(), scalar_t(1), ff_tois_->data(),
+                                                                  ff_contact_->data(), max_depth, tol, ms,
+                                                                  sccd::ToiOutput::PerPair);
+                    smesh::idx_t* const a = ff_first_->data();
+                    smesh::idx_t* const b = ff_second_->data();
+                    const uint8_t* const c = ff_contact_->data();
+                    int8_t* const k = ff_kind_->data();
+                    const smesh::idx_t* const* const quads = faces_->data();
+                    const smesh::idx_t* const* const fe = fe_->data();
+                    sccd::parallel_for_br(0, n, [&](const ptrdiff_t rbegin, const ptrdiff_t rend) {
+                        for (ptrdiff_t i = rbegin; i < rend; ++i) {
+                            smesh::idx_t f = a[i], s = b[i];
+                            k[i] = (int8_t)ff::typed_contact<smesh::idx_t>(c[i], a[i], b[i], quads, fe, f, s);
+                            a[i] = f;
+                            b[i] = s;
+                        }
+                    });
+                }
+            } else {
+#if defined(SCCD_ENABLE_CUDA)
+                ff_tois_ = device_output_(ff_tois_, detail::kFfTois, n);
+                ff_contact_ = device_output_(ff_contact_, detail::kFfContact, n);
+                ff_kind_ = device_output_(ff_kind_, detail::kFfKind, n);
+                if (n > 0) {
+                    SMESH_TRACE_SCOPE("Narrow phase: F2F");
+                    sccd::device::narrow_phase_ff<scalar_t, smesh::idx_t>(
+                        n, ff_first_->data(), ff_second_->data(), points_t0->data(), points_t1->data(), 1,
+                        faces_->data(), scalar_t(1), ff_tois_->data(), ff_contact_->data(), max_depth, tol, ms,
+                        sccd::ToiOutput::PerPair);
+                    sccd::device::typed_contacts<smesh::idx_t>(n, ff_first_->data(), ff_second_->data(),
+                                                               ff_contact_->data(), faces_->data(), fe_->data(),
+                                                               ff_kind_->data());
+                    check_read_back(cudaDeviceSynchronize(), "the face-face narrow phase");
+                }
+#endif
+            }
+            kind = ff_kind_;
+            first = ff_first_;
+            second = ff_second_;
+            tois = ff_tois_;
+            return SCCD_SUCCESS;
+        }
+
+        /**
+         * \brief How many pairs of faces sharing no node intersect at \p points
+         * (within \p tol). \p undecided, when not null, gets the number the
+         * search could not tell within its budget (faces touching tangentially
+         * to within a tiny gap).
+         */
+        ptrdiff_t count_face_face_intersections(const smesh::SharedBuffer<scalar_t*>& points,
+                                                const int max_depth,
+                                                const scalar_t tol,
+                                                ptrdiff_t* const undecided = nullptr) {
+            SMESH_TRACE_SCOPE("CCD::count_face_face_intersections");
+            if (!has_face_face()) SMESH_ERROR("sccd: the face-face query needs quad faces\n");
+            if (!vaabb_) init();
+            face_face_candidates_(points, points);
+            const ptrdiff_t n = ff_first_->size();
+            if (undecided) *undecided = 0;
+            if (n == 0) return 0;
+            if (execution_space_ == smesh::EXECUTION_SPACE_HOST) {
+                return sccd::narrow_phase_ff_static<scalar_t, smesh::idx_t>(n, ff_first_->data(), ff_second_->data(),
+                                                                            points->data(), 1, faces_->data(), nullptr,
+                                                                            max_depth, tol, undecided);
+            }
+#if defined(SCCD_ENABLE_CUDA)
+            return sccd::device::narrow_phase_ff_static<scalar_t, smesh::idx_t>(
+                n, ff_first_->data(), ff_second_->data(), points->data(), 1, faces_->data(), nullptr, max_depth, tol,
+                undecided);
+#else
+            return 0;
+#endif
+        }
+
     private:
         static smesh::ElemType canonical_face_element_type(const std::shared_ptr<smesh::Mesh>& mesh) {
             if (!mesh || mesh->n_blocks() != 1) {
@@ -270,6 +401,17 @@ namespace sccd {
         smesh::SharedBuffer<scalar_t> ee_tois_;
 
         smesh::SharedBuffer<scalar_t> cumulative_max_;
+
+        // Face-face (quad skins): each face's edges, the face boxes sorted for
+        // the face-against-face sweep, and the query's outputs.
+        smesh::SharedBuffer<smesh::idx_t*> fe_;
+        smesh::SharedBuffer<scalar_t*> ffaabb_;
+        smesh::SharedBuffer<smesh::idx_t> ffidx_;
+        smesh::SharedBuffer<smesh::idx_t> ff_first_;
+        smesh::SharedBuffer<smesh::idx_t> ff_second_;
+        smesh::SharedBuffer<scalar_t> ff_tois_;
+        smesh::SharedBuffer<uint8_t> ff_contact_;
+        smesh::SharedBuffer<int8_t> ff_kind_;
 
         // Separating axis chosen from the vertex AABBs and reused across the
         // F2V and E2E sorts/scans within the same broad_phase invocation.
@@ -1954,6 +2096,53 @@ namespace sccd {
 #endif
         }
 
+        /**
+         * \brief Pairs of faces sharing no node whose boxes over the motion
+         * overlap, into ff_first_ (lower id) and ff_second_. A sweep over the
+         * face boxes of its own: the vertex-face and edge-edge steps may use the
+         * cell lists, which hold no face-against-face query.
+         */
+        void face_face_candidates_(const smesh::SharedBuffer<scalar_t*>& p0, const smesh::SharedBuffer<scalar_t*>& p1) {
+            SMESH_TRACE_SCOPE("Broad_phase: F2F");
+            const ptrdiff_t n_faces = mesh_->block(0)->n_elements();
+            if (!ffaabb_) {
+                ffaabb_ = smesh::create_buffer<scalar_t>(6, n_faces, execution_space_);
+                ffidx_ = smesh::create_buffer<smesh::idx_t>(n_faces, execution_space_);
+            }
+            if (execution_space_ == smesh::EXECUTION_SPACE_HOST) {
+                sccd::compute_aabbs(4, n_faces, faces_->data(), p0->data(), p1->data(), ffaabb_->data(), rounding_);
+                const int axis = sccd::choose_axis(n_faces, ffaabb_->data());
+                sccd::sort_along_axis(n_faces, axis, ffaabb_->data(), ffidx_->data(), scratch_->data(), &sort_scratch_);
+                sccd::count_self_overlaps<4>(axis, n_faces, ffaabb_->data(), ffidx_->data(), 1, faces_->data(),
+                                             ccdptr_->data());
+                const ptrdiff_t n = ccdptr_->data()[n_faces];
+                ff_first_ = smesh::create_buffer<smesh::idx_t>(n, execution_space_);
+                ff_second_ = smesh::create_buffer<smesh::idx_t>(n, execution_space_);
+                if (n > 0) {
+                    sccd::collect_self_overlaps<4>(axis, n_faces, ffaabb_->data(), ffidx_->data(), 1, faces_->data(),
+                                                   ccdptr_->data(), ff_first_->data(), ff_second_->data());
+                }
+                return;
+            }
+#if defined(SCCD_ENABLE_CUDA)
+            sccd::device::compute_aabbs(4, n_faces, faces_->data(), p0->data(), p1->data(), ffaabb_->data(), rounding_);
+            const int axis = sccd::device::choose_axis(n_faces, ffaabb_->data());
+            sccd::device::sort_along_axis(n_faces, axis, ffaabb_->data(), ffidx_->data(), scratch_->data());
+            sccd::device::count_self_overlaps<4>(axis, n_faces, ffaabb_->data(), ffidx_->data(), 1, faces_->data(),
+                                                 ccdptr_->data());
+            ptrdiff_t n = 0;
+            check_read_back(cudaMemcpy(&n, ccdptr_->data() + n_faces, sizeof(n), cudaMemcpyDeviceToHost),
+                            "the face-face overlap count");
+            ff_first_ = device_output_(ff_first_, detail::kFfFirst, n);
+            ff_second_ = device_output_(ff_second_, detail::kFfSecond, n);
+            if (n > 0) {
+                sccd::device::collect_self_overlaps<4>(axis, n_faces, ffaabb_->data(), ffidx_->data(), 1,
+                                                       faces_->data(), ccdptr_->data(), ff_first_->data(),
+                                                       ff_second_->data());
+            }
+#endif
+        }
+
         // ---- Combined-pipeline glue (matches previous behaviour) -------------
 
         int broad_phase_host(const sccd::ToiOutput toi_output) {
@@ -2048,25 +2237,95 @@ namespace sccd {
         void init() {
             SMESH_TRACE_SCOPE("CCD::init");
 
-            auto n2n_crs = mesh_->edge_graph();
-            auto row_idx_temp = smesh::create_host_buffer<smesh::idx_t>(n2n_crs->nnz());
-            smesh::crs_to_coo(mesh_->n_nodes(), n2n_crs->rowptr()->data(), row_idx_temp->data());
-
             const int dim = mesh_->spatial_dimension();
             SMESH_ASSERT(dim == 3);
 
             const ptrdiff_t n_nodes = mesh_->n_nodes();
             const ptrdiff_t n_faces = mesh_->block(0)->n_elements();
-            const ptrdiff_t n_edges = n2n_crs->nnz();
+
+            // Each edge once, as (lower node, higher node). smesh's edge graph is upper triangular for
+            // simplices, but holds every edge in both directions otherwise (quads): there the lower
+            // half is dropped.
+            auto n2n_crs = mesh_->edge_graph();
+            const auto* const rowptr = n2n_crs->rowptr()->data();
+            auto e1_host = n2n_crs->colidx();
+            const smesh::idx_t* const colidx = e1_host->data();
+            ptrdiff_t n_edges = 0;
+            for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+                for (auto k = rowptr[i]; k < rowptr[i + 1]; ++k) n_edges += colidx[k] > (smesh::idx_t)i;
+            }
+            auto e0_host = smesh::create_host_buffer<smesh::idx_t>(n_edges);
+            if (n_edges == (ptrdiff_t)n2n_crs->nnz()) {
+                smesh::crs_to_coo(n_nodes, rowptr, e0_host->data());
+            } else {
+                auto upper = smesh::create_host_buffer<smesh::idx_t>(n_edges);
+                ptrdiff_t e = 0;
+                for (ptrdiff_t i = 0; i < n_nodes; ++i) {
+                    for (auto k = rowptr[i]; k < rowptr[i + 1]; ++k) {
+                        if (!(colidx[k] > (smesh::idx_t)i)) continue;
+                        e0_host->data()[e] = (smesh::idx_t)i;
+                        upper->data()[e] = colidx[k];
+                        e++;
+                    }
+                }
+                e1_host = upper;
+            }
+
+            // smesh winds a quad's corners around it; the vertex-quad narrow phase reads them in
+            // lexicographic order over the parameter square, (0,0) (1,0) (0,1) (1,1)
+            // (sccd_narrowphase_quad.hpp): the last two swap.
+            smesh::SharedBuffer<smesh::idx_t*> lexicographic;
+            if (face_element_type_ == smesh::QUADSHELL4) {
+                lexicographic = smesh::create_host_buffer<smesh::idx_t>(4, n_faces);
+                const smesh::idx_t* const* const wound = mesh_->block(0)->elements()->data();
+                smesh::idx_t* const* const out = lexicographic->data();
+                const int from[4] = {0, 1, 3, 2};
+                for (int k = 0; k < 4; ++k) {
+                    for (ptrdiff_t f = 0; f < n_faces; ++f) out[k][f] = wound[from[k]][f];
+                }
+            }
+
+            // Each quad's edges by side, for naming face-face contacts
+            // (sccd_rootfinder_ff.hpp: side 0 = corners 0 1, 1 = 1 3, 2 = 2 3,
+            // 3 = 0 2). The unique edges above are sorted by their lower node.
+            smesh::SharedBuffer<smesh::idx_t*> fe_host;
+            if (lexicographic) {
+                std::vector<ptrdiff_t> row(n_nodes + 1, 0);
+                const smesh::idx_t* const E0 = e0_host->data();
+                const smesh::idx_t* const E1 = e1_host->data();
+                for (ptrdiff_t e = 0; e < n_edges; ++e) row[E0[e] + 1]++;
+                for (ptrdiff_t i = 0; i < n_nodes; ++i) row[i + 1] += row[i];
+                fe_host = smesh::create_host_buffer<smesh::idx_t>(4, n_faces);
+                const smesh::idx_t* const* const lex = lexicographic->data();
+                smesh::idx_t* const* const fe = fe_host->data();
+                const int corners[4][2] = {{0, 1}, {1, 3}, {2, 3}, {0, 2}};
+                for (ptrdiff_t f = 0; f < n_faces; ++f) {
+                    for (int side = 0; side < 4; ++side) {
+                        const smesh::idx_t u = lex[corners[side][0]][f], v = lex[corners[side][1]][f];
+                        const smesh::idx_t lo = std::min(u, v), hi = std::max(u, v);
+                        smesh::idx_t id = -1;
+                        for (ptrdiff_t e = row[lo]; e < row[lo + 1]; ++e) {
+                            if (E1[e] == hi) {
+                                id = (smesh::idx_t)e;
+                                break;
+                            }
+                        }
+                        if (id < 0) SMESH_ERROR("sccd: quad %ld has a side that is not an edge\n", (long)f);
+                        fe[side][f] = id;
+                    }
+                }
+            }
 
             if (execution_space_ == smesh::EXECUTION_SPACE_HOST) {
-                e0_ = row_idx_temp;
-                e1_ = n2n_crs->colidx();
-                faces_ = mesh_->block(0)->elements();
+                fe_ = fe_host;
+                e0_ = e0_host;
+                e1_ = e1_host;
+                faces_ = lexicographic ? lexicographic : mesh_->block(0)->elements();
             } else {
-                e0_ = smesh::to_device(row_idx_temp);
-                e1_ = smesh::to_device(n2n_crs->colidx());
-                faces_ = mesh_->block(0)->device_elements_SoA();
+                if (fe_host) fe_ = smesh::to_device(fe_host);
+                e0_ = smesh::to_device(e0_host);
+                e1_ = smesh::to_device(e1_host);
+                faces_ = lexicographic ? smesh::to_device(lexicographic) : mesh_->block(0)->device_elements_SoA();
             }
 
             edges_ = smesh::create_2d(std::vector{e0_, e1_});

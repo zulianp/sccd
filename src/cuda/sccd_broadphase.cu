@@ -979,6 +979,8 @@ namespace sccd {
         }
 
         void release_dfs_stacks();  // sccd_narrowphase.cu
+        void release_vq_box_queue();  // sccd_narrowphase_vq.cu
+        void release_ff_box_queue();  // sccd_narrowphase_ff.cu
 
 #if defined(__HIP_PLATFORM_SPIRV__)
         void dfs_stack_bytes(size_t (&bytes)[2]);  // sccd_narrowphase.cu
@@ -1088,6 +1090,8 @@ namespace sccd {
         static void release_cached_memory_here() {
             for (int s = 0; s < static_cast<int>(WorkspaceSlot::Count); ++s) workspace(static_cast<WorkspaceSlot>(s)).release();
             release_dfs_stacks();
+            release_vq_box_queue();
+            release_ff_box_queue();
             detail::device_output_pool().release();
         }
 
@@ -1285,11 +1289,16 @@ SCCD_BP_INSTANTIATE_COUNT_SELF_OVERLAPS(2, float, int32_t);
 SCCD_BP_INSTANTIATE_COUNT_SELF_OVERLAPS(2, float, int64_t);
 SCCD_BP_INSTANTIATE_COUNT_SELF_OVERLAPS(2, double, int32_t);
 SCCD_BP_INSTANTIATE_COUNT_SELF_OVERLAPS(2, double, int64_t);
+// Faces against faces, for the face-face query on quad skins.
+SCCD_BP_INSTANTIATE_COUNT_SELF_OVERLAPS(4, float, int32_t);
+SCCD_BP_INSTANTIATE_COUNT_SELF_OVERLAPS(4, double, int32_t);
 
 SCCD_BP_INSTANTIATE_COLLECT_SELF_OVERLAPS(2, float, int32_t);
 SCCD_BP_INSTANTIATE_COLLECT_SELF_OVERLAPS(2, float, int64_t);
 SCCD_BP_INSTANTIATE_COLLECT_SELF_OVERLAPS(2, double, int32_t);
 SCCD_BP_INSTANTIATE_COLLECT_SELF_OVERLAPS(2, double, int64_t);
+SCCD_BP_INSTANTIATE_COLLECT_SELF_OVERLAPS(4, float, int32_t);
+SCCD_BP_INSTANTIATE_COLLECT_SELF_OVERLAPS(4, double, int32_t);
 
 SCCD_BP_INSTANTIATE_CUMMAX(float);
 SCCD_BP_INSTANTIATE_CUMMAX(double);

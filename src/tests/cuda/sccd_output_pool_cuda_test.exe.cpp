@@ -35,8 +35,10 @@ namespace {
     // Two triangulated unit sheets: one at rest at z = 0, the other, shifted in x and y off the
     // first one's nodes, falling through it from z = 0.5 to z = -0.5. Its vertices cross the rest
     // sheet's faces and its edges the rest sheet's edges, so every output slot is drawn.
+    // The same sheets as quads draw the face-face query's slots.
     struct Sheets {
         std::shared_ptr<smesh::Mesh> mesh;
+        std::shared_ptr<smesh::Mesh> quads;
         smesh::SharedBuffer<scalar_t*> p0;
         smesh::SharedBuffer<scalar_t*> p1;
     };
@@ -78,8 +80,23 @@ namespace {
             }
         }
 
+        auto quads = smesh::create_host_buffer<smesh::idx_t>(4, n_tris / 2);
+        ptrdiff_t q = 0;
+        for (int sheet = 0; sheet < 2; ++sheet) {
+            const smesh::idx_t base = sheet * kSide * kSide;
+            for (int j = 0; j + 1 < kSide; ++j) {
+                for (int i = 0; i + 1 < kSide; ++i) {
+                    const smesh::idx_t a = base + j * kSide + i, b = a + 1, c = a + kSide, d = c + 1;
+                    const smesh::idx_t quad[4] = {a, b, d, c};
+                    for (int v = 0; v < 4; ++v) quads->data()[v][q] = quad[v];
+                    ++q;
+                }
+            }
+        }
+
         Sheets s;
         s.mesh = std::make_shared<smesh::Mesh>(smesh::Communicator::self(), smesh::TRI3, elements, x0);
+        s.quads = std::make_shared<smesh::Mesh>(smesh::Communicator::self(), smesh::QUADSHELL4, quads, x0);
         s.p0 = smesh::to_device(x0);
         s.p1 = smesh::to_device(x1);
         return s;
@@ -89,6 +106,9 @@ namespace {
         int err{SCCD_SUCCESS};
         smesh::SharedBuffer<smesh::idx_t> v_overlap, f_overlap, e0_overlap, e1_overlap;
         smesh::SharedBuffer<scalar_t> vf_toi, ee_toi;
+        smesh::SharedBuffer<int8_t> ff_kind;
+        smesh::SharedBuffer<smesh::idx_t> ff_first, ff_second;
+        smesh::SharedBuffer<scalar_t> ff_toi;
     };
 
     Step run_step(const Sheets& s) {
@@ -104,7 +124,11 @@ namespace {
                                          out.ee_toi,
                                          69,
                                          scalar_t(3e-8));
-        return out;  // the CCD, and its hold on the outputs, goes here
+        if (out.err != SCCD_SUCCESS) return out;
+        auto ff = sccd::CCD<scalar_t>::create(s.quads, smesh::EXECUTION_SPACE_DEVICE);
+        out.err = ff->find_face_face_impacts(
+                s.p0, s.p1, out.ff_kind, out.ff_first, out.ff_second, out.ff_toi, 69, scalar_t(3e-8), scalar_t(1e-3));
+        return out;  // the CCDs, and their hold on the outputs, go here
     }
 
     std::vector<pair_t> sorted_pairs(const smesh::SharedBuffer<smesh::idx_t>& first,

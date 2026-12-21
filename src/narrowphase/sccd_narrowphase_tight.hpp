@@ -37,6 +37,7 @@
 #include "sccd_numerical_error.hpp"
 #include "sccd_tolerance.hpp"
 #include "sccd_parallel.hpp"
+#include "sccd_rootfinder_quad.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -95,6 +96,17 @@
 
 #ifndef SCCD_NARROWPHASE_TIGHT_VSIZE_EE
 #define SCCD_NARROWPHASE_TIGHT_VSIZE_EE SCCD_NARROWPHASE_TIGHT_VSIZE
+#endif
+
+// Vertex-quad does not follow vertex-face down to 2 lanes on NEON. Measured on
+// an Apple M-series (all cores), 20,000 queries per set (planted hits, near
+// misses, broad-phase-like far misses), time per call against the scalar search
+// it replaced: 4 lanes 0.91 / 1.01 / 1.18x per pair and 0.98 / 1.09 / 1.30x
+// earliest; 2 lanes 0.59 / 0.69 / 0.81x and 0.68 / 0.77 / 0.94x; 8 lanes
+// 0.48 / 0.53 / 0.69x. So it takes the base width: 4 on NEON, 2 on x86 (not
+// measured there yet).
+#ifndef SCCD_NARROWPHASE_TIGHT_VSIZE_VQ
+#define SCCD_NARROWPHASE_TIGHT_VSIZE_VQ SCCD_NARROWPHASE_TIGHT_VSIZE
 #endif
 
 // How many blocks of lanes one parallel task takes, or 0 for the shared
@@ -200,41 +212,53 @@ namespace sccd {
      * used, in the same order, so the values are bit-identical either way and
      * the error certificate is unaffected.
      */
-    template <bool IsVertexFace, typename T>
-    static SCCD_ALWAYS_INLINE T tight_corner_at(const T p0, const T p1, const T p2, const T p3, const T u, const T v) {
-        if constexpr (IsVertexFace) {
+    /**
+     * \brief The query kinds the tight kernel runs.
+     *
+     * Vertex-face and edge-edge are TightInclusion's two queries and keep its
+     * expressions and its error bound. Vertex-quad is a vertex against a
+     * bilinear quad (nodes in lexicographic order, sccd_narrowphase_quad.hpp):
+     * the same search over (t, u, v), with F still multilinear, so the hull of
+     * the 8 corner values is still its exact range over a box. Only the corner
+     * expression, the number of points (5), the tolerances and the error bound
+     * differ, and the triangle's u + v <= 1 cut does not apply.
+     */
+    enum TightKind : int { kTightVF = 0, kTightEE = 1, kTightVQ = 2 };
+
+    /** \brief Points per query: (vertex, f0, f1, f2), (ea0, ea1, eb0, eb1) or (vertex, q00, q10, q01, q11). */
+    template <int Kind>
+    static constexpr int tight_points = Kind == kTightVQ ? 5 : 4;
+
+    template <int Kind, typename T>
+    static SCCD_ALWAYS_INLINE T tight_corner_at(const T* const p, const T u, const T v) {
+        if constexpr (Kind == kTightVF) {
             // vertex minus the point (u, v) of the triangle
-            const T face = (p2 - p1) * u + (p3 - p1) * v + p1;
-            return p0 - face;
-        } else {
+            const T face = (p[2] - p[1]) * u + (p[3] - p[1]) * v + p[1];
+            return p[0] - face;
+        } else if constexpr (Kind == kTightEE) {
             // point u of edge a minus point v of edge b
-            const T va = (p1 - p0) * u + p0;
-            const T vb = (p3 - p2) * v + p2;
+            const T va = (p[1] - p[0]) * u + p[0];
+            const T vb = (p[3] - p[2]) * v + p[2];
             return va - vb;
+        } else {
+            // vertex minus the point (u, v) of the bilinear quad: along u on the
+            // sides v = 0 and v = 1, then along v. numerical_error_bound_vq is
+            // derived for exactly this sequence of operations.
+            const T lo = (p[2] - p[1]) * u + p[1];
+            const T hi = (p[4] - p[3]) * u + p[3];
+            const T face = (hi - lo) * v + lo;
+            return p[0] - face;
         }
     }
 
-    template <bool IsVertexFace, typename T>
-    static SCCD_ALWAYS_INLINE T tight_corner(const T a0,
-                                          const T a1,
-                                          const T a2,
-                                          const T a3,
-                                          const T d0,
-                                          const T d1,
-                                          const T d2,
-                                          const T d3,
-                                          const T t,
-                                          const T u,
-                                          const T v) {
+    template <int Kind, typename T>
+    static SCCD_ALWAYS_INLINE T tight_corner(const T* const a, const T* const d, const T t, const T u, const T v) {
         // d_k is (end - start), exactly the subexpression TightInclusion forms
         // as (x_t1 - x_t0); hoisting it out of the corner loop does not change
         // any rounding, since it is the same single subtraction either way.
-        const T p0 = d0 * t + a0;
-        const T p1 = d1 * t + a1;
-        const T p2 = d2 * t + a2;
-        const T p3 = d3 * t + a3;
-
-        return tight_corner_at<IsVertexFace, T>(p0, p1, p2, p3, u, v);
+        T p[tight_points<Kind>];
+        for (int k = 0; k < tight_points<Kind>; ++k) p[k] = d[k] * t + a[k];
+        return tight_corner_at<Kind, T>(p, u, v);
     }
 
     /**
@@ -257,11 +281,11 @@ namespace sccd {
     }
 
     /** \brief Geometry for a block of queries, as structure-of-arrays. */
-    template <typename T, int VSIZE>
+    template <typename T, int VSIZE, int NP>
     struct TightQueryBlock {
-        // [point][dim][lane]: points are (vertex, f0, f1, f2) or (ea0, ea1, eb0, eb1)
-        T start[4][3][VSIZE];
-        T delta[4][3][VSIZE];  // end - start, hoisted out of the corner loop
+        // [point][dim][lane]: the points of tight_points
+        T start[NP][3][VSIZE];
+        T delta[NP][3][VSIZE];  // end - start, hoisted out of the corner loop
         T tol[3][VSIZE];       // per-axis domain tolerance
         T err[3][VSIZE];       // per-axis numerical error bound
     };
@@ -320,20 +344,20 @@ namespace sccd {
          * vectorize; a refill costs far less than the 24 corner evaluations it
          * feeds.
          */
-        template <typename T, int VSIZE>
+        template <typename T, int VSIZE, int NP>
         struct TightLaneGeometry {
-            T start[4][3][VSIZE];
-            T delta[4][3][VSIZE];
+            T start[NP][3][VSIZE];
+            T delta[NP][3][VSIZE];
             T tol[3][VSIZE];
             T err[3][VSIZE];
         };
 
-        template <typename T, int VSIZE>
-        static SCCD_ALWAYS_INLINE void tight_load_lane(const TightQueryBlock<T, VSIZE>& block,
+        template <typename T, int VSIZE, int NP>
+        static SCCD_ALWAYS_INLINE void tight_load_lane(const TightQueryBlock<T, VSIZE, NP>& block,
                                                     const int q,
                                                     const int l,
-                                                    TightLaneGeometry<T, VSIZE>& lane) {
-            for (int k = 0; k < 4; ++k) {
+                                                    TightLaneGeometry<T, VSIZE, NP>& lane) {
+            for (int k = 0; k < NP; ++k) {
                 for (int d = 0; d < 3; ++d) {
                     lane.start[k][d][l] = block.start[k][d][q];
                     lane.delta[k][d][l] = block.delta[k][d][q];
@@ -375,8 +399,8 @@ namespace sccd {
          * one flat SIMD loop even though each lane may be splitting a different
          * axis.
          */
-        template <bool IsVertexFace, typename T, int VSIZE>
-        static void tight_eval_mid_face(const TightLaneGeometry<T, VSIZE>& lane,
+        template <int Kind, typename T, int VSIZE>
+        static void tight_eval_mid_face(const TightLaneGeometry<T, VSIZE, tight_points<Kind>>& lane,
                                      const T (&mt)[4][VSIZE],
                                      const T (&mu)[4][VSIZE],
                                      const T (&mv)[4][VSIZE],
@@ -390,14 +414,13 @@ namespace sccd {
                 // all. #pragma omp simd does not help, since it is inert unless
                 // the consumer happens to compile with OpenMP enabled, and the
                 // kernel must not depend on that.
-                const T* const SCCD_RESTRICT a0 = lane.start[0][d];
-                const T* const SCCD_RESTRICT a1 = lane.start[1][d];
-                const T* const SCCD_RESTRICT a2 = lane.start[2][d];
-                const T* const SCCD_RESTRICT a3 = lane.start[3][d];
-                const T* const SCCD_RESTRICT d0 = lane.delta[0][d];
-                const T* const SCCD_RESTRICT d1 = lane.delta[1][d];
-                const T* const SCCD_RESTRICT d2 = lane.delta[2][d];
-                const T* const SCCD_RESTRICT d3 = lane.delta[3][d];
+                constexpr int NP = tight_points<Kind>;
+                const T* SCCD_RESTRICT a[NP];
+                const T* SCCD_RESTRICT dl[NP];
+                for (int k = 0; k < NP; ++k) {
+                    a[k] = lane.start[k][d];
+                    dl[k] = lane.delta[k][d];
+                }
 
                 // Corners k and k+2 of a mid face always share a t value, for
                 // every split axis: tight_mid_corner's four entries pair up as
@@ -431,21 +454,19 @@ namespace sccd {
                         }
                         const T t = tk[l];
                         assert(t == mt[k1][l] && "mid-face corners k and k+2 must share a t value");
-                        const T p0 = d0[l] * t + a0[l];
-                        const T p1 = d1[l] * t + a1[l];
-                        const T p2 = d2[l] * t + a2[l];
-                        const T p3 = d3[l] * t + a3[l];
-                        o0[l] = tight_corner_at<IsVertexFace, T>(p0, p1, p2, p3, u0[l], v0[l]);
-                        o1[l] = tight_corner_at<IsVertexFace, T>(p0, p1, p2, p3, u1[l], v1[l]);
+                        T p[NP];
+                        for (int k = 0; k < NP; ++k) p[k] = dl[k][l] * t + a[k][l];
+                        o0[l] = tight_corner_at<Kind, T>(p, u0[l], v0[l]);
+                        o1[l] = tight_corner_at<Kind, T>(p, u1[l], v1[l]);
                     }
                 }
             }
         }
 
         /** \brief All 8 corners of one box, scalar; used only to seed a root. */
-        template <bool IsVertexFace, typename T>
-        static void tight_eval_all_corners(const T start[4][3],
-                                        const T delta[4][3],
+        template <int Kind, typename T>
+        static void tight_eval_all_corners(const T start[][3],
+                                        const T delta[][3],
                                         const T lo[3],
                                         const T hi[3],
                                         T corner[3][8]) {
@@ -454,9 +475,12 @@ namespace sccd {
                     const T t = (c & 4) ? hi[0] : lo[0];
                     const T u = (c & 2) ? hi[1] : lo[1];
                     const T v = (c & 1) ? hi[2] : lo[2];
-                    corner[d][c] = tight_corner<IsVertexFace, T>(
-                        start[0][d], start[1][d], start[2][d], start[3][d],
-                        delta[0][d], delta[1][d], delta[2][d], delta[3][d], t, u, v);
+                    T a[tight_points<Kind>], dd[tight_points<Kind>];
+                    for (int k = 0; k < tight_points<Kind>; ++k) {
+                        a[k] = start[k][d];
+                        dd[k] = delta[k][d];
+                    }
+                    corner[d][c] = tight_corner<Kind, T>(a, dd, t, u, v);
                 }
             }
         }
@@ -465,12 +489,12 @@ namespace sccd {
          * \brief TightInclusion's acceptance test for one lane.
          * \return False when the box provably contains no root and can be dropped.
          */
-        template <typename T, int VSIZE>
+        template <typename T, int VSIZE, int NP>
         static SCCD_ALWAYS_INLINE bool tight_classify(const T (&fmin)[3][VSIZE],
                                                    const T (&fmax)[3][VSIZE],
                                                    const T (&box_lo)[3][VSIZE],
                                                    const T (&box_hi)[3][VSIZE],
-                                                   const TightLaneGeometry<T, VSIZE>& lane,
+                                                   const TightLaneGeometry<T, VSIZE, NP>& lane,
                                                    const int l,
                                                    bool& accept) {
             bool box_in = true;
@@ -494,10 +518,10 @@ namespace sccd {
         }
 
         /** \brief Axis with the largest width/tolerance ratio (TightInclusion's rule). */
-        template <typename T, int VSIZE>
+        template <typename T, int VSIZE, int NP>
         static SCCD_ALWAYS_INLINE int tight_split_axis(const T (&box_lo)[3][VSIZE],
                                                     const T (&box_hi)[3][VSIZE],
-                                                    const TightLaneGeometry<T, VSIZE>& lane,
+                                                    const TightLaneGeometry<T, VSIZE, NP>& lane,
                                                     const int l) {
             int best = 0;
             T best_ratio = -std::numeric_limits<T>::max();
@@ -543,13 +567,13 @@ namespace sccd {
     /**
      * \brief TightInclusion-equivalent vectorized narrow phase.
      *
-     * \tparam IsVertexFace true for vertex-face queries, false for edge-edge.
-     * \param overlap0 vertex ids (VF) or first-edge ids (EE).
-     * \param overlap1 face ids (VF) or second-edge ids (EE).
-     * \param prims    faces[3] (VF) or edges[2] (EE).
+     * \tparam Kind     kTightVF, kTightEE or kTightVQ.
+     * \param overlap0 vertex ids (VF, VQ) or first-edge ids (EE).
+     * \param overlap1 face ids (VF), second-edge ids (EE) or quad ids (VQ).
+     * \param prims    faces[3] (VF), edges[2] (EE) or quads[4] (VQ, lexicographic).
      * \param toi_output 0 writes one global minimum, 1 writes one value per query.
      */
-    template <bool IsVertexFace, typename T, typename I>
+    template <int Kind, typename T, typename I>
     static int narrow_phase_tight_impl(const size_t noverlaps,
                                       const I* const SCCD_RESTRICT overlap0,
                                       const I* const SCCD_RESTRICT overlap1,
@@ -563,8 +587,11 @@ namespace sccd {
                                       const T tol,
                                       const ToiOutput toi_output) {
         using T_HP = double;
-        constexpr int VSIZE =
-            IsVertexFace ? SCCD_NARROWPHASE_TIGHT_VSIZE_VF : SCCD_NARROWPHASE_TIGHT_VSIZE_EE;
+        constexpr bool IsVertexFace = Kind == kTightVF;
+        constexpr int NP = tight_points<Kind>;
+        constexpr int VSIZE = Kind == kTightVF   ? SCCD_NARROWPHASE_TIGHT_VSIZE_VF
+                              : Kind == kTightEE ? SCCD_NARROWPHASE_TIGHT_VSIZE_EE
+                                                 : SCCD_NARROWPHASE_TIGHT_VSIZE_VQ;
         if (noverlaps == 0) {
             if (toi != nullptr && toi_output == ToiOutput::Earliest) {
                 toi[0] = sccd::min<T>(T(1), max_toi);
@@ -603,7 +630,7 @@ namespace sccd {
                 const int block_size =
                     static_cast<int>(sccd::min<ptrdiff_t>(VSIZE, static_cast<ptrdiff_t>(noverlaps) - block_begin));
 
-                TightQueryBlock<T_HP, VSIZE> block;
+                TightQueryBlock<T_HP, VSIZE, NP> block;
                 T_HP toi_q[VSIZE];
 
 #ifdef SCCD_NP_COUNT_BOXES
@@ -633,7 +660,7 @@ namespace sccd {
 
                 for (int q = 0; q < VSIZE; ++q) {
                     toi_q[q] = seed;
-                    for (int k = 0; k < 4; ++k) {
+                    for (int k = 0; k < NP; ++k) {
                         for (int d = 0; d < 3; ++d) {
                             block.start[k][d][q] = T_HP(0);
                             block.delta[k][d][q] = T_HP(0);
@@ -647,13 +674,17 @@ namespace sccd {
 
                 for (int q = 0; q < block_size; ++q) {
                     const ptrdiff_t i = block_begin + q;
-                    I node[4];
-                    if constexpr (IsVertexFace) {
+                    I node[NP];
+                    if constexpr (Kind == kTightVF) {
                         const size_t f = static_cast<size_t>(overlap1[i]) * element_stride;
                         node[0] = overlap0[i];
                         node[1] = prims[0][f];
                         node[2] = prims[1][f];
                         node[3] = prims[2][f];
+                    } else if constexpr (Kind == kTightVQ) {
+                        const size_t f = static_cast<size_t>(overlap1[i]) * element_stride;
+                        node[0] = overlap0[i];
+                        for (int k = 0; k < 4; ++k) node[k + 1] = prims[k][f];
                     } else {
                         const size_t ea = static_cast<size_t>(overlap0[i]) * element_stride;
                         const size_t eb = static_cast<size_t>(overlap1[i]) * element_stride;
@@ -663,9 +694,9 @@ namespace sccd {
                         node[3] = prims[1][eb];
                     }
 
-                    T_HP ps[4][3];
-                    T_HP pe[4][3];
-                    for (int k = 0; k < 4; ++k) {
+                    T_HP ps[NP][3];
+                    T_HP pe[NP][3];
+                    for (int k = 0; k < NP; ++k) {
                         for (int d = 0; d < 3; ++d) {
                             ps[k][d] = T_HP(v0[d][node[k]]);
                             pe[k][d] = T_HP(v1[d][node[k]]);
@@ -675,16 +706,20 @@ namespace sccd {
                     }
 
                     T_HP qt[3];
-                    if constexpr (IsVertexFace) {
+                    T_HP qe[3];
+                    if constexpr (Kind == kTightVF) {
                         compute_face_vertex_tolerance<T_HP>(
                             T_HP(tol), ps[0], ps[1], ps[2], ps[3], pe[0], pe[1], pe[2], pe[3], qt);
-                    } else {
+                        numerical_error_bound<true, T_HP>(ps[0], ps[1], ps[2], ps[3], pe[0], pe[1], pe[2], pe[3], qe);
+                    } else if constexpr (Kind == kTightEE) {
                         compute_edge_edge_tolerance<T_HP>(
                             T_HP(tol), ps[0], ps[1], ps[2], ps[3], pe[0], pe[1], pe[2], pe[3], qt);
+                        numerical_error_bound<false, T_HP>(ps[0], ps[1], ps[2], ps[3], pe[0], pe[1], pe[2], pe[3], qe);
+                    } else {
+                        compute_vertex_quad_tolerance<T_HP>(
+                            T_HP(tol), ps[0], ps[1], ps[2], ps[3], ps[4], pe[0], pe[1], pe[2], pe[3], pe[4], qt);
+                        numerical_error_bound_vq<T_HP>(ps, pe, qe);
                     }
-                    T_HP qe[3];
-                    numerical_error_bound<IsVertexFace, T_HP>(
-                        ps[0], ps[1], ps[2], ps[3], pe[0], pe[1], pe[2], pe[3], qe);
 
                     for (int d = 0; d < 3; ++d) {
                         block.tol[d][q] = qt[d];
@@ -703,15 +738,15 @@ namespace sccd {
                     root.hi[1] = T_HP(1);
                     root.lo[2] = T_HP(0);
                     root.hi[2] = T_HP(1);
-                    T_HP rs[4][3];
-                    T_HP rd[4][3];
-                    for (int k = 0; k < 4; ++k) {
+                    T_HP rs[NP][3];
+                    T_HP rd[NP][3];
+                    for (int k = 0; k < NP; ++k) {
                         for (int d = 0; d < 3; ++d) {
                             rs[k][d] = block.start[k][d][q];
                             rd[k][d] = block.delta[k][d][q];
                         }
                     }
-                    detail::tight_eval_all_corners<IsVertexFace, T_HP>(rs, rd, root.lo, root.hi, root.corner);
+                    detail::tight_eval_all_corners<Kind, T_HP>(rs, rd, root.lo, root.hi, root.corner);
 
                     // Pushed even when the time budget is already zero: a box of
                     // zero extent in t can still hold a contact at t == 0, and
@@ -731,7 +766,7 @@ namespace sccd {
                 int split_axis[VSIZE];
                 T_HP split_mid[VSIZE];
                 uint8_t will_split[VSIZE];
-                detail::TightLaneGeometry<T_HP, VSIZE> lane;
+                detail::TightLaneGeometry<T_HP, VSIZE, NP> lane;
                 int lane_query[VSIZE];
                 int lane_depth[VSIZE];
                 uint8_t active[VSIZE];
@@ -758,7 +793,7 @@ namespace sccd {
                     will_split[l] = 0;
                     // Idle lanes evaluate a zero box over query 0's geometry;
                     // the result is finite and discarded.
-                    detail::tight_load_lane<T_HP, VSIZE>(block, 0, l, lane);
+                    detail::tight_load_lane<T_HP, VSIZE, NP>(block, 0, l, lane);
                 }
 
                 while (true) {
@@ -777,7 +812,7 @@ namespace sccd {
                                 continue;
                             }
                             if (lane_query[l] != b.query) {
-                                detail::tight_load_lane<T_HP, VSIZE>(block, b.query, l, lane);
+                                detail::tight_load_lane<T_HP, VSIZE, NP>(block, b.query, l, lane);
                             }
                             lane_query[l] = b.query;
                             lane_depth[l] = b.depth;
@@ -827,7 +862,7 @@ namespace sccd {
                             ++g_np_host_level[lv < 80 ? lv : 79];
                         }
 #endif
-                        if (!detail::tight_classify<T_HP, VSIZE>(
+                        if (!detail::tight_classify<T_HP, VSIZE, NP>(
                                 fmin, fmax, box_lo, box_hi, lane, l, accept)) {
                             continue;  // no root in this box
                         }
@@ -842,7 +877,7 @@ namespace sccd {
                             continue;
                         }
 
-                        const int axis = detail::tight_split_axis<T_HP, VSIZE>(box_lo, box_hi, lane, l);
+                        const int axis = detail::tight_split_axis<T_HP, VSIZE, NP>(box_lo, box_hi, lane, l);
                         T_HP mid;
                         if (!tight_bisect<T_HP>(box_lo[axis][l], box_hi[axis][l], mid)) {
                             // Cannot subdivide further; accepting is conservative.
@@ -875,7 +910,7 @@ namespace sccd {
                         }
                     }
 
-                    detail::tight_eval_mid_face<IsVertexFace, T_HP, VSIZE>(
+                    detail::tight_eval_mid_face<Kind, T_HP, VSIZE>(
                         lane, mt, mu, mv, will_split, mid_face);
 
                     // Phase 3: assemble both children from the parent's corners
@@ -1000,14 +1035,14 @@ namespace sccd {
                              const ToiOutput toi_output) {
 #ifdef SCCD_NP_COUNT_BOXES
         const unsigned long long before_ = g_np_host_boxes;
-        const int rc_ = narrow_phase_tight_impl<true, T, I>(
+        const int rc_ = narrow_phase_tight_impl<kTightVF, T, I>(
             noverlaps, voverlap, first_out, v0, v1, element_stride, faces, max_toi, toi, max_depth, tol, toi_output);
         fprintf(stderr, "sccd-np-count vf host-conservative stride=%d queries=%zu boxes=%llu per_query=%.1f\n",
                 toi_output, noverlaps, g_np_host_boxes - before_,
                 noverlaps ? (double)(g_np_host_boxes - before_) / (double)noverlaps : 0.0);
         return rc_;
 #else
-        return narrow_phase_tight_impl<true, T, I>(
+        return narrow_phase_tight_impl<kTightVF, T, I>(
             noverlaps, voverlap, first_out, v0, v1, element_stride, faces, max_toi, toi, max_depth, tol, toi_output);
 #endif
     }
@@ -1027,16 +1062,37 @@ namespace sccd {
                              const ToiOutput toi_output) {
 #ifdef SCCD_NP_COUNT_BOXES
         const unsigned long long before_ = g_np_host_boxes;
-        const int rc_ = narrow_phase_tight_impl<false, T, I>(
+        const int rc_ = narrow_phase_tight_impl<kTightEE, T, I>(
             noverlaps, e0overlap, e1overlap, v0, v1, element_stride, edges, max_toi, toi, max_depth, tol, toi_output);
         fprintf(stderr, "sccd-np-count ee host-conservative stride=%d queries=%zu boxes=%llu per_query=%.1f\n",
                 toi_output, noverlaps, g_np_host_boxes - before_,
                 noverlaps ? (double)(g_np_host_boxes - before_) / (double)noverlaps : 0.0);
         return rc_;
 #else
-        return narrow_phase_tight_impl<false, T, I>(
+        return narrow_phase_tight_impl<kTightEE, T, I>(
             noverlaps, e0overlap, e1overlap, v0, v1, element_stride, edges, max_toi, toi, max_depth, tol, toi_output);
 #endif
+    }
+
+    /**
+     * \brief Vertex-quad times of impact, TightInclusion's predicate on a
+     * bilinear quad: \p quads[0..3] are the corners (0,0), (1,0), (0,1), (1,1).
+     */
+    template <typename T, typename I>
+    int narrow_phase_tight_vq(const size_t noverlaps,
+                             const I* const SCCD_RESTRICT voverlap,
+                             const I* const SCCD_RESTRICT qoverlap,
+                             T** const SCCD_RESTRICT v0,
+                             T** const SCCD_RESTRICT v1,
+                             const size_t element_stride,
+                             I** const SCCD_RESTRICT quads,
+                             const T max_toi,
+                             T* const SCCD_RESTRICT toi,
+                             const int max_depth,
+                             const T tol,
+                             const ToiOutput toi_output) {
+        return narrow_phase_tight_impl<kTightVQ, T, I>(
+            noverlaps, voverlap, qoverlap, v0, v1, element_stride, quads, max_toi, toi, max_depth, tol, toi_output);
     }
 
     SCCD_FP_STRICT_END

@@ -384,30 +384,6 @@ namespace sccd {
         return contains_zero;
     }
 
-    /**
-     * \brief Acceptance for the vertex-quad search.
-     *
-     * The quad search accepts on exactly the same conditions as the triangle
-     * Relaxed search, so this forwards rather than repeating them. It was a
-     * character-for-character copy of codomain_acceptance apart from one local's
-     * name, which meant a fix to either would reach only half the library --
-     * and the fix that function's own comment records, padding origin
-     * containment with the certified bound instead of machine epsilon, is
-     * exactly the kind that must reach both.
-     *
-     * `numerical_error` is what makes the rejection sound. Every other condition
-     * is free to be as loose as it likes, because accepting early only reports
-     * an earlier time of impact; only origin containment can lose a root.
-     */
-    template <typename T>
-    inline bool codomain_acceptance_vq(const T fmin[3],
-                                       const T fmax[3],
-                                       const T tol,
-                                       const T tols[3],
-                                       const T numerical_error[3],
-                                       bool &accept) {
-        return codomain_acceptance<T>(fmin, fmax, tol, tols, numerical_error, accept);
-    }
 
 
     template <typename T>

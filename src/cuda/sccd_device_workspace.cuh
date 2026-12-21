@@ -95,7 +95,7 @@ namespace sccd {
          * Separate slots so that two buffers needed at the same time (for
          * example CUB temp storage and the sort's index array) never alias.
          */
-        enum class WorkspaceSlot { TempStorage = 0, SortIndex, Scratch, NarrowPhaseToi, Count };
+        enum class WorkspaceSlot { TempStorage = 0, SortIndex, Scratch, NarrowPhaseToi, BoxSearchKeys, Count };
 
         static_assert(std::is_trivially_destructible<DeviceWorkspace>::value,
                       "freed by the exit-time release, not at static destruction");

@@ -225,7 +225,7 @@ namespace sccd {
         warned = true;
         fprintf(stderr,
                 "SCCD: SCCD_NARROWPHASE_MODE=%ld does not apply to quads -- the vertex-quad "
-                "root finder has one variant and does not consult the mode.\n",
+                "and face-face searches run the Tight predicate only.\n",
                 value);
     }
 
